@@ -1,0 +1,785 @@
+#!/usr/bin/env python3
+"""sup — run coding agents like containers.
+
+    sup start develop "review bug 1" --cwd ~/code/api
+    sup add develop:pr-review "check out pr 239"
+    sup ps
+    sup logs -f              # every agent, docker-compose style
+    sup logs develop -f      # one session
+    sup attach develop:pr-review
+    sup stop develop:pr-review
+    sup prune                # forget agents that are no longer running
+
+Agents live in tmux windows, grouped into sessions. A ref is `session` or
+`session:window`; a bare session means "the default window", which is `main`.
+
+No daemon, no config file. State lives in one JSONL log per agent; the agents
+append to it via their own hook/extension mechanisms.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HOME = Path(os.environ.get("SUP_HOME", Path.home() / ".sup"))
+LOGS = HOME / "logs"
+
+# tmux sessions are namespaced so `sup stop develop` can never kill a session
+# of yours that happens to share the name.
+PREFIX = os.environ.get("SUP_TMUX", "sup")
+DEFAULT_WINDOW = "main"
+
+COLORS = ["\033[36m", "\033[32m", "\033[33m", "\033[35m", "\033[34m", "\033[31m"]
+DIM, BOLD, RESET = "\033[2m", "\033[1m", "\033[0m"
+ICON = {"starting": ".", "idle": ".", "working": "*", "blocked": "!", "done": "+",
+        "gone": "x", "error": "x"}
+
+# ------------------------------------------------------------------- refs
+
+BAD = set(" \t/:.")
+
+
+def parse_ref(ref: str, default_window: str | None = None) -> tuple[str, str | None]:
+    """`develop` -> (develop, default_window); `develop:pr-review` -> both.
+
+    tmux parses targets the same way, which is the whole reason for the colon.
+    """
+    session, sep, window = ref.partition(":")
+    window = window if sep else None
+    for part, what in ((session, "session"), (window, "window")):
+        if part is None:
+            continue
+        if not part or part.startswith("-") or BAD & set(part):
+            sys.exit(f"bad {what} name {part!r} in ref {ref!r} "
+                     f"(no spaces, '/', ':' or '.')")
+    return session, window if window is not None else default_window
+
+
+def tmux_session(session: str) -> str:
+    return f"{PREFIX}/{session}"
+
+
+# ---------------------------------------------------------------- log writing
+
+def log_path(session: str, window: str) -> Path:
+    return LOGS / session / f"{window}.jsonl"
+
+
+def append(path: Path, state: str, msg: str, **extra) -> None:
+    """One line per event. Append-only, line-buffered — safe from many writers."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"ts": time.time(), "state": state, "msg": msg, **extra}
+    with open(path, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def tail_state(path: Path) -> dict:
+    """Current state = last line of the log. No daemon needed."""
+    if not path.exists():
+        return {}
+    last = {}
+    with open(path) as f:
+        for line in f:
+            try:
+                last = json.loads(line)
+            except json.JSONDecodeError:
+                pass
+    return last
+
+
+def known_agents() -> list[tuple[str, str]]:
+    """Every (session, window) that has ever been logged, sorted."""
+    if not LOGS.exists():
+        return []
+    return sorted((p.parent.name, p.stem) for p in LOGS.glob("*/*.jsonl"))
+
+
+# ------------------------------------------------------------- claude adapter
+
+CLAUDE_EVENTS = {
+    "SessionStart": ("idle", "session started"),
+    "UserPromptSubmit": ("working", "prompt submitted"),
+    "PreToolUse": ("working", None),        # None -> use tool name
+    "Notification": ("blocked", None),
+    "Stop": ("done", "turn finished"),
+    "SessionEnd": ("gone", "session ended"),
+}
+
+
+def relay() -> int:
+    """Claude hook target: reads hook JSON on stdin, appends one log line.
+
+    Writes straight to $SUP_LOG — the same variable the pi extension uses — so
+    the hook path never has to resolve a ref into a path.
+    """
+    dest = os.environ.get("SUP_LOG")
+    if not dest:
+        return 0
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        return 0
+
+    event = payload.get("hook_event_name", "")
+    mapped = CLAUDE_EVENTS.get(event)
+    if not mapped:
+        return 0
+    state, msg = mapped
+
+    if event == "PreToolUse":
+        tool = payload.get("tool_name", "tool")
+        inp = payload.get("tool_input", {}) or {}
+        detail = inp.get("command") or inp.get("file_path") or inp.get("pattern") or ""
+        msg = f"{tool} {str(detail)[:100]}".strip()
+    elif event == "Notification":
+        msg = str(payload.get("message", "waiting"))
+        if "waiting for your input" in msg.lower():
+            state = "idle"
+
+    try:
+        append(Path(dest), state, msg, session_id=payload.get("session_id"))
+    except OSError:
+        pass  # never wedge the agent over a log write
+    return 0
+
+
+def claude_settings() -> Path:
+    """Wire every lifecycle event to this script's `relay` subcommand."""
+    cmd = f"{sys.executable} {Path(__file__).resolve()} relay"
+    hooks = {ev: [{"hooks": [{"type": "command", "command": cmd, "timeout": 5}]}]
+             for ev in CLAUDE_EVENTS}
+    p = HOME / "claude-hooks.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"hooks": hooks}, indent=2))
+    return p
+
+
+# ----------------------------------------------------------------- pi adapter
+
+PI_EXTENSION = '''// Written by sup. Appends pi lifecycle events to $SUP_LOG.
+import fs from "node:fs";
+export default (pi: any) => {
+  const file = process.env.SUP_LOG;
+  if (!file) return;
+  const w = (state: string, msg: string) =>
+    fs.appendFileSync(file, JSON.stringify({ ts: Date.now() / 1000, state, msg }) + "\\n");
+  pi.on("session_start", () => w("idle", "session started"));
+  pi.on("agent_start", () => w("working", "turn started"));
+  pi.on("tool_call", (event: any) => {
+    let preview = "";
+    try {
+      preview = JSON.stringify(event.input ?? {}) ?? "";
+    } catch {
+      preview = "[unserializable]";
+    }
+    w("working", `${event.toolName ?? "tool"} ${preview.slice(0, 100)}`.trim());
+  });
+  pi.on("agent_settled", () => w("done", "settled"));
+};
+'''
+
+
+def pi_extension() -> Path:
+    p = HOME / "pi-sup.ts"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(PI_EXTENSION)
+    return p
+
+
+# --------------------------------------------------------------------- tmux
+
+def tmux(*args, **kw):
+    try:
+        return subprocess.run(["tmux", *args], **kw)
+    except FileNotFoundError:
+        sys.exit("tmux not found on PATH")
+
+
+def has_session(session: str) -> bool:
+    r = tmux("has-session", "-t", f"={tmux_session(session)}", capture_output=True)
+    return r.returncode == 0
+
+
+def live() -> set[tuple[str, str]] | None:
+    """Every live (session, window) under our prefix.
+
+    None means tmux isn't answering — don't claim agents are gone.
+    """
+    try:
+        r = subprocess.run(["tmux", "list-windows", "-a", "-F", "#S\t#W"],
+                           capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
+    if r.returncode != 0:
+        # no server running at all is a legitimate "nothing is live"
+        return set() if "no server running" in r.stderr else None
+    out = set()
+    for line in r.stdout.splitlines():
+        sess, _, win = line.partition("\t")
+        head, sep, name = sess.partition("/")
+        if sep and head == PREFIX:
+            out.add((name, win))
+    return out
+
+
+def live_windows(session: str) -> set[str] | None:
+    got = live()
+    return None if got is None else {w for s, w in got if s == session}
+
+
+def free_window(session: str) -> str:
+    """`main` if it's free, else agent-2, agent-3, ... — for `add` with no window."""
+    taken = live_windows(session) or set()
+    taken |= {w for s, w in known_agents() if s == session}
+    if DEFAULT_WINDOW not in taken:
+        return DEFAULT_WINDOW
+    n = 2
+    while f"agent-{n}" in taken:
+        n += 1
+    return f"agent-{n}"
+
+
+# -------------------------------------------------------------------- prompt
+
+# `-p` with no value means "ask the editor", the way `git commit` does.
+EDITOR_PROMPT = object()
+
+PROMPT_TEMPLATE = """
+# Write the prompt to type into the agent once it boots.
+# Lines starting with '#' are ignored; an empty prompt aborts.
+"""
+
+
+def editor() -> list[str]:
+    """The editor to open, git-style: $SUP_EDITOR, $VISUAL, $EDITOR, nvim."""
+    for var in ("SUP_EDITOR", "VISUAL", "EDITOR"):
+        val = os.environ.get(var)
+        if val:
+            return shlex.split(val)
+    return ["/usr/bin/nvim"]
+
+
+def edit_prompt() -> str:
+    """Open the editor on a scratch file and return what was written."""
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "SUP_PROMPT"
+        path.write_text(PROMPT_TEMPLATE)
+        cmd = [*editor(), str(path)]
+        try:
+            code = subprocess.call(cmd)
+        except FileNotFoundError:
+            sys.exit(f"editor not found: {cmd[0]}")
+        if code != 0:
+            sys.exit(f"editor exited {code} — aborting")
+        text = path.read_text()
+
+    lines = [l for l in text.splitlines() if not l.lstrip().startswith("#")]
+    return "\n".join(lines).strip()
+
+
+def resolve_prompt(a) -> str | None:
+    """The prompt to type: -p text, -p (editor), or the positional task."""
+    if a.prompt is EDITOR_PROMPT:
+        text = edit_prompt()
+        if not text:
+            sys.exit("empty prompt — aborting")
+        return text
+    return a.prompt or a.task
+
+
+# How long to keep nudging a prompt that never left the input box, and how
+# often to look. Boots behind a cold node cache or a dozen MCP servers are
+# slow, so this has to outlast the worst of them.
+SUBMIT_TIMEOUT = 20.0
+POLL = 0.5
+
+
+def input_box(target: str) -> str | None:
+    """What is sitting in the agent's input box, or None if there is no box.
+
+    The box is the region between the last two horizontal rules the TUI draws.
+    None means "no box on screen" — the agent is still booting, or it is not a
+    TUI we recognise — and every caller treats that as "cannot tell".
+    """
+    r = tmux("capture-pane", "-p", "-t", target, capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    lines = r.stdout.splitlines()
+    rules = [i for i, l in enumerate(lines) if l.strip().startswith("\u2500" * 8)]
+    if len(rules) < 2:
+        return None
+    inner = "\n".join(lines[rules[-2] + 1:rules[-1]]).strip()
+    return inner.lstrip("\u276f\u203a>").strip()
+
+
+def wait_ready(target: str, timeout: float) -> None:
+    """Wait for the agent to draw its input box before typing into it."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if input_box(target) is not None:
+            return
+        time.sleep(POLL)
+
+
+def type_prompt(target: str, text: str) -> bool:
+    """Type the prompt into the agent; C-j keeps a multi-line one intact.
+
+    Returns whether the prompt was confirmed to have been submitted.
+    """
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if i:
+            tmux("send-keys", "-t", target, "C-j", check=True)
+        if line:
+            tmux("send-keys", "-t", target, "-l", line, check=True)
+    tmux("send-keys", "-t", target, "Enter", check=True)
+    return confirm_submitted(target, text)
+
+
+def squash(text: str) -> str:
+    """Drop every space so a prompt wrapped across box lines still matches."""
+    return "".join(text.split())
+
+
+def confirm_submitted(target: str, text: str) -> bool:
+    """Resend Enter until the prompt is no longer sitting in the input box.
+
+    A TUI that is still initialising reads the whole burst out of the pty in
+    one go, keeps the text and swallows the newline — the prompt ends up typed
+    but unsent, which is why attaching and pressing Enter yourself fixed it.
+    The prompt leaving the box is the only proof the turn actually started, so
+    poll for that and nudge until it happens.
+
+    Matching our own text, rather than waiting for an empty box, matters: an
+    untouched Claude box is not empty, it holds a greyed-out placeholder hint.
+    """
+    needle = squash(text)[:30]
+    deadline = time.time() + SUBMIT_TIMEOUT
+    while time.time() < deadline:
+        time.sleep(POLL)
+        box = input_box(target)
+        if box is None:
+            continue          # no box yet (or not a TUI we read) — keep looking
+        if needle not in squash(box):
+            return True       # gone from the box: the agent took it
+        tmux("send-keys", "-t", target, "Enter", check=True)
+    return False
+
+
+# ------------------------------------------------------------------ commands
+
+def spawn(session: str, window: str, a, new_session: bool) -> None:
+    """Create the tmux window, launch the agent in it, type the prompt."""
+    # Resolved first: the editor may abort, and nothing should exist by then.
+    prompt = resolve_prompt(a)
+    cwd = str(Path(a.cwd).expanduser().resolve())
+    path = log_path(session, window)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("")  # fresh log per run
+
+    if a.agent == "claude":
+        launch = f"claude --settings {claude_settings()}"
+    elif a.agent == "pi":
+        launch = f"pi -e {pi_extension()}"
+    else:
+        sys.exit(f"unknown agent: {a.agent}")
+
+    env = ["-e", f"SUP_AGENT={session}:{window}", "-e", f"SUP_LOG={path}",
+           *[x for kv in (a.env or []) for x in ("-e", kv)]]
+    ts = tmux_session(session)
+
+    if new_session:
+        tmux("new-session", "-d", "-s", ts, "-n", window, "-c", cwd, *env, check=True)
+    else:
+        # "sup/develop:" (with the colon) means "the session, next free index".
+        # A bare session name is a target-window and resolves to an existing
+        # window, so tmux tries to create at that index and fails.
+        tmux("new-window", "-d", "-t", f"{ts}:", "-n", window, "-c", cwd,
+             *env, check=True)
+
+    target = f"{ts}:{window}"
+    tmux("send-keys", "-t", target, launch, "Enter", check=True)
+    append(path, "starting", f"{a.agent} in {cwd}", agent=a.agent, cwd=cwd)
+
+    if prompt:
+        time.sleep(a.delay)
+        wait_ready(target, SUBMIT_TIMEOUT)
+        if not type_prompt(target, prompt):
+            append(path, "error", "prompt may not have been submitted")
+            print(f"warning: could not confirm the prompt was submitted — "
+                  f"sup attach {session}:{window}", file=sys.stderr)
+
+    ref = f"{session}:{window}"
+    print(f"started {ref} ({a.agent}) in {cwd}")
+    print(f"  sup logs {ref} -f   |   sup attach {ref}")
+
+
+def cmd_start(a) -> None:
+    session, window = parse_ref(a.ref, DEFAULT_WINDOW)
+    if has_session(session):
+        sys.exit(f"session '{session}' already exists — "
+                 f"sup add {session}:<window> \"<task>\"")
+    spawn(session, window, a, new_session=True)
+
+
+def cmd_add(a) -> None:
+    session, window = parse_ref(a.ref)
+    if not has_session(session):
+        sys.exit(f"no session '{session}' — sup start {session} \"<task>\" first")
+    if window is None:
+        window = free_window(session)
+    elif window in (live_windows(session) or set()):
+        sys.exit(f"agent '{session}:{window}' already running — "
+                 f"sup stop {session}:{window} first")
+    spawn(session, window, a, new_session=False)
+
+
+def cmd_ps(a) -> None:
+    running = live()
+    rows = []
+    for session, window in known_agents():
+        last = tail_state(log_path(session, window))
+        if not last:
+            continue
+        state = last.get("state", "?")
+        if running is not None and state != "gone" and (session, window) not in running:
+            state = "gone"
+        if state == "gone" and not a.all:
+            continue
+        age = time.time() - last.get("ts", time.time())
+        rows.append((session, window, state, f"{int(age)}s",
+                     str(last.get("msg", ""))[:60]))
+
+    if not rows:
+        print("no agents" if a.all else "no agents (sup ps -a for stopped ones)")
+        return
+    sw = max(7, max(len(r[0]) for r in rows))
+    ww = max(5, max(len(r[1]) for r in rows))
+    print(f"{BOLD}{'SESSION':<{sw}}  {'AGENT':<{ww}}  {'STATE':<9} {'AGE':>6}  "
+          f"ACTIVITY{RESET}")
+    seen = None
+    for session, window, state, age, msg in rows:
+        head = "" if session == seen else session
+        seen = session
+        print(f"{head:<{sw}}  {window:<{ww}}  {ICON.get(state,'?')} {state:<7} "
+              f"{age:>6}  {DIM}{msg}{RESET}")
+
+
+def expand(refs: list[str]) -> list[tuple[str, str]]:
+    """Refs -> agents. A bare session means every agent in it."""
+    agents = known_agents()
+    if not refs:
+        return agents
+    out = []
+    for ref in refs:
+        session, window = parse_ref(ref)
+        hits = [(s, w) for s, w in agents
+                if s == session and (window is None or w == window)]
+        if not hits:
+            sys.exit(f"no agent matching '{ref}' — sup ps -a")
+        out += [h for h in hits if h not in out]
+    return out
+
+
+def cmd_logs(a) -> None:
+    agents = expand(a.refs)
+    if not agents:
+        print("no agents")
+        return
+
+    # one session in play -> the session name is noise in every gutter
+    solo = len({s for s, _ in agents}) == 1
+    label = {(s, w): (w if solo else f"{s}:{w}") for s, w in agents}
+    width = max(len(v) for v in label.values())
+    color = {k: COLORS[i % len(COLORS)] for i, k in enumerate(agents)}
+
+    def emit(key, line: str) -> None:
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        ts = time.strftime("%H:%M:%S", time.localtime(r.get("ts", 0)))
+        state = r.get("state", "")
+        print(f"{color[key]}{label[key]:<{width}}{RESET} {DIM}{ts}{RESET} "
+              f"{ICON.get(state,' ')} {state:<8} {r.get('msg','')}", flush=True)
+
+    handles, backlog = {}, []
+    for key in agents:
+        p = log_path(*key)
+        if not p.exists():
+            continue
+        f = open(p)
+        backlog += [(key, ln) for ln in f.readlines()]
+        handles[key] = f
+
+    # interleave the replay by timestamp, not by file
+    def ts_of(item):
+        try:
+            return json.loads(item[1]).get("ts", 0)
+        except json.JSONDecodeError:
+            return 0
+
+    backlog.sort(key=ts_of)
+    for key, line in (backlog[-a.tail:] if a.tail > 0 else []):
+        emit(key, line)
+
+    if not a.follow:
+        return
+    try:
+        while True:
+            got = False
+            for key, f in handles.items():
+                for line in f:
+                    emit(key, line)
+                    got = True
+            if not got:
+                time.sleep(0.3)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_attach(a) -> None:
+    """Attach from outside tmux; switch-client from inside it.
+
+    `tmux attach` refuses to nest. When we're already a tmux client, the right
+    verb is switch-client, which moves this client to the target session.
+    """
+    session, window = parse_ref(a.ref)
+    if not has_session(session):
+        sys.exit(f"no session '{session}' — sup ps")
+    ts = tmux_session(session)
+    target = ts
+    if window is not None:
+        if window not in (live_windows(session) or {window}):
+            sys.exit(f"no agent '{session}:{window}' — sup ps")
+        target = f"{ts}:{window}"
+
+    if os.environ.get("TMUX"):
+        # already inside tmux: switch this client instead of nesting
+        r = tmux("switch-client", "-t", target, capture_output=True, text=True)
+        if r.returncode:
+            sys.exit(r.stderr.strip() or "switch-client failed")
+        return
+
+    if window is not None:
+        tmux("select-window", "-t", target)
+    os.execvp("tmux", ["tmux", "attach", "-t", ts])
+
+
+def cmd_stop(a) -> None:
+    for ref in a.refs:
+        session, window = parse_ref(ref)
+        ts = tmux_session(session)
+        windows = live_windows(session)
+
+        if window is None:
+            # killing a whole session is the most destructive thing here, and
+            # it is one word away from killing a single agent
+            if windows and len(windows) > 1 and not a.all:
+                sys.exit(f"'{session}' holds {len(windows)} agents "
+                         f"({', '.join(sorted(windows))}) — "
+                         f"sup stop {session} --all, or name one")
+            tmux("kill-session", "-t", f"={ts}", capture_output=True)
+            for w in sorted(windows or {w for s, w in known_agents() if s == session}):
+                append(log_path(session, w), "gone", "stopped")
+            n = len(windows or [])
+            print(f"stopped {session} ({n} agent{'' if n == 1 else 's'})")
+            continue
+
+        tmux("kill-window", "-t", f"{ts}:{window}", capture_output=True)
+        append(log_path(session, window), "gone", "stopped")
+        print(f"stopped {session}:{window}")
+
+
+def cmd_prune(a) -> None:
+    """Delete the logs of every agent that no longer has a tmux window.
+
+    The log *is* the agent as far as `ps` is concerned, so this is what makes a
+    stopped agent go away for good. It never touches a live one.
+    """
+    running = live()
+    if running is None:
+        sys.exit("tmux isn't answering — refusing to prune on an unknown "
+                 "liveness (is the server up?)")
+
+    agents = expand(a.refs)
+    dead = [(s, w) for s, w in agents if (s, w) not in running]
+    if not dead:
+        n = len(agents)
+        print("no agents" if not n else
+              f"nothing to prune ({n} agent{'' if n == 1 else 's'} still live)")
+        return
+
+    for session, window in dead:
+        if a.dry_run:
+            print(f"would remove {session}:{window}")
+            continue
+        log_path(session, window).unlink(missing_ok=True)
+        print(f"removed {session}:{window}")
+
+    if a.dry_run:
+        return
+    # a session is just a directory of logs; an empty one is not a session
+    for d in {log_path(s, w).parent for s, w in dead}:
+        try:
+            d.rmdir()
+        except OSError:
+            pass  # still holds live agents
+
+    n = len(dead)
+    print(f"pruned {n} agent{'' if n == 1 else 's'}")
+
+
+# ---------------------------------------------------------------------- main
+
+def add_launch_flags(s) -> None:
+    s.add_argument("task", nargs="?", metavar='"<task>"',
+                   help="prompt to type once the agent boots (optional — omit "
+                        "for an agent sitting at an empty prompt)")
+    s.add_argument("-p", "--prompt", nargs="?", const=EDITOR_PROMPT,
+                   metavar='"<prompt>"',
+                   help="same as the positional task; with no value, opens "
+                        "$EDITOR (default: /usr/bin/nvim) to write it")
+    s.add_argument("--agent", default="claude", choices=["claude", "pi"],
+                   help="which CLI to run (default: claude)")
+    s.add_argument("--cwd", default=".", metavar="DIR",
+                   help="directory the agent runs in, git or not (default: .)")
+    s.add_argument("-e", "--env", action="append", metavar="K=V",
+                   help="environment for this agent; repeatable "
+                        "(e.g. -e PORT=4001)")
+    s.add_argument("--delay", type=float, default=2.0, metavar="SECONDS",
+                   help="wait before typing the task (default: 2.0)")
+
+
+REFS = """\
+A ref is `session` or `session:agent` — one tmux session per sup session, one
+window per agent. A bare `develop` means the default agent `main`; for `logs`
+and `stop` it means every agent in the session."""
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(
+        prog="sup", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="run coding agents like containers",
+        epilog=f"""\
+{REFS}
+
+examples:
+  sup start develop "review bug 1" --cwd ~/code/api
+  sup add develop:pr-review "check out pr 239"
+  sup ps
+  sup logs -f
+  sup attach develop:pr-review
+  sup stop develop:pr-review
+  sup prune
+
+`sup <command> -h` for the flags of one command.""")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="<command>")
+
+    def parser(name, help, epilog):
+        return sub.add_parser(
+            name, help=help, description=help, epilog=epilog,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    s = parser("start", "open a session and launch its first agent", f"""\
+{REFS}
+
+`start` errors if the session already exists — use `sup add` to put another
+agent into a session that is already open.
+
+examples:
+  sup start develop "review bug 1"              # session develop, agent main
+  sup start develop:pr-review "check out pr 239"
+  sup start api "migrate auth" --cwd ~/code/api-auth -e PORT=4001
+  sup start scratch                             # no task: empty prompt""")
+    s.add_argument("ref", metavar="session[:agent]",
+                   help="session to open, and optionally the agent name "
+                        "(default agent: main)")
+    add_launch_flags(s)
+    s.set_defaults(fn=cmd_start)
+
+    s = parser("add", "launch another agent in an existing session", """\
+`add` errors if the session isn't already open. Omit `:agent` and it takes
+`main` if free, otherwise `agent-2`, `agent-3`, …
+
+examples:
+  sup add develop:pr-review "check out pr 239"
+  sup add develop "fix the changelog"           # auto-named agent-2""")
+    s.add_argument("ref", metavar="session[:agent]",
+                   help="session to add to, and optionally the agent name "
+                        "(default: next free name)")
+    add_launch_flags(s)
+    s.set_defaults(fn=cmd_add)
+
+    s = parser("ps", "what is everyone doing", """\
+states: . starting/idle   * working   ! blocked   + done   x gone""")
+    s.add_argument("-a", "--all", action="store_true",
+                   help="include stopped agents")
+    s.set_defaults(fn=cmd_ps)
+
+    s = parser("logs", "stream activity", """\
+examples:
+  sup logs                      # last 20 events, everywhere
+  sup logs -f                   # follow everything
+  sup logs develop -f           # one whole session
+  sup logs develop:pr-review -f # one agent
+  sup logs -n 0 -f              # only new events""")
+    s.add_argument("refs", nargs="*", metavar="session[:agent]",
+                   help="agents or sessions to show (default: all)")
+    s.add_argument("-f", "--follow", action="store_true",
+                   help="keep streaming new events")
+    s.add_argument("-n", "--tail", type=int, default=20, metavar="N",
+                   help="events of backlog per agent (default: 20)")
+    s.set_defaults(fn=cmd_logs)
+
+    s = parser("attach", "open a session, optionally on one agent", """\
+Detach with the usual tmux key (ctrl-b d) — the agent keeps running.""")
+    s.add_argument("ref", metavar="session[:agent]",
+                   help="session to attach to, and optionally which agent's "
+                        "window to land on")
+    s.set_defaults(fn=cmd_attach)
+
+    s = parser("stop", "kill agents or whole sessions", """\
+examples:
+  sup stop develop:pr-review    # one agent
+  sup stop docs                 # a session holding one agent
+  sup stop develop -a           # a session holding several""")
+    s.add_argument("refs", nargs="+", metavar="session[:agent]",
+                   help="agents to kill; a bare session kills all of its agents")
+    s.add_argument("-a", "--all", action="store_true",
+                   help="allow killing a session that holds several agents")
+    s.set_defaults(fn=cmd_stop)
+
+    s = parser("prune", "forget stopped agents", """\
+Deletes the log of every agent that no longer has a tmux window — logs are the
+only state there is, so this is what removes a stopped agent from `sup ps -a`
+for good. Live agents are never touched. It also drops that agent's history,
+which is not recoverable.
+
+examples:
+  sup prune                     # everything that isn't live
+  sup prune -n                  # show what that would remove
+  sup prune develop             # only within one session
+  sup prune develop:pr-review   # only that one""")
+    s.add_argument("refs", nargs="*", metavar="session[:agent]",
+                   help="limit to these agents or sessions (default: all)")
+    s.add_argument("-n", "--dry-run", action="store_true",
+                   help="list what would be removed, remove nothing")
+    s.set_defaults(fn=cmd_prune)
+
+    s = sub.add_parser("relay")  # internal: hook/extension callback
+    s.set_defaults(fn=lambda a: sys.exit(relay()))
+
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
