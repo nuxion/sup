@@ -40,6 +40,10 @@ the whole of what it did, and the old name is not kept as an alias.
 - Added: `sup --version` / `-V`, and a `sup` field on the `starting` log line,
   so a log says which copy of sup wrote it.
 - Added: `install.sh`, with `--prefix` and `--uninstall`.
+- Added: `release.sh` — checks that the version, the changelog and git agree,
+  then tags, pushes and publishes a GitHub release with `sup` as its asset.
+- Added: a LICENSE file. MIT, which is what the old packaging metadata claimed
+  before it was removed.
 - Changed: the pi extension records the session id on every event, not just at
   `session_start` — `/new`, `/resume` and `/fork` re-fire it with a new id in
   the same window, and the last one in the log is the live one.

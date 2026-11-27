@@ -377,7 +377,8 @@ each double-count promotes an unrelated transcript in the same directory to
 
 ### 2.16 Install is a copy, and the installer exists to say so
 
-**Decision:** `install.sh` copies `sup` into a bin directory. There is no package, no build step, and no entry point. The
+**Decision:** `install.sh` copies `sup` into a bin directory. There is no
+package, no build step, and no entry point. The
 non-functional setuptools metadata in `pyproject.toml` was removed rather than
 repaired.
 
@@ -434,6 +435,39 @@ the log record (3), `$SUP_LOG` (2.12), and the exit status of anything
 scriptable. Activity text is not one of them — it's for reading, and 2.1 bounds
 what it can even say.
 
+### 2.18 A release is a tag; the script is the pre-flight
+
+**Decision:** `release.sh` reads the version out of `sup`, checks that
+everything else agrees with it, then creates an annotated tag, pushes it, and
+publishes a GitHub release whose body is the changelog section and whose asset
+is `sup` itself. It edits nothing.
+
+**Why the script doesn't bump the version:** writing `VERSION` and the changelog
+section is the part that requires judgement — what changed, and whether that's a
+MINOR. A script that did it from commit messages would be inventing the one
+thing a human should state. So the split is: you write the claim, it refuses to
+publish a claim that isn't true.
+
+**What it refuses, and why each one is a real mistake:** a version that doesn't
+match what `sup --version` reports (the asset would disagree with its own
+release); a changelog with no section for it (a release with no notes); a dirty
+tree (the tag wouldn't describe what you tested); unpushed commits (the tag
+points at a commit GitHub hasn't got, and `--verify-tag` would fail *after* the
+local tag existed); a tag that already exists here or on the remote (that
+release is already cut). Then it prints the notes and asks, because pushing a
+tag and publishing a release are the two things in this repo that leave the
+machine.
+
+**Why the single file is a release asset:** `sup` is one file, so "install the
+released version" can be a `curl` into `~/.local/bin` with no clone and no
+package index. That is only true as long as 2.16 holds.
+
+**Deliberately not done:** no CI workflow that publishes on tag push. It would
+move the decision to publish from a prompt you answered to a `git push` you
+might not have meant, and the thing it would automate is already one command.
+There is no build step for it to run, which is the only other reason to want
+one.
+
 ---
 
 ## 3. Layout
@@ -459,7 +493,9 @@ In the repo:
 ```
 sup                            the tool
 install.sh                     copies it onto your PATH (2.16)
+release.sh                     tags, pushes and publishes a release (2.18)
 CHANGELOG.md                   what changed, and what counts as a change (2.17)
+LICENSE                        MIT
 pyproject.toml                 formatter/type-checker config only (2.16)
 README.md / spec.md            usage / this
 ```
@@ -510,6 +546,11 @@ which is the compromise noted in 4.
 - The version is only as honest as the install. A copy you moved by hand
   reports whatever `VERSION` it was built with, which is correct, and says
   nothing about what else is on the PATH.
+- `install.sh` and `release.sh` are bash, and `release.sh` additionally needs
+  `gh` authenticated. Neither is needed to *run* `sup`.
+- Nothing tests `sup` automatically. There is no test suite and no CI, so
+  "the checks passed" before a release means the checks in `release.sh`, which
+  are about the release and not about the code.
 - An agent sup just started is invisible to `sup history` until the agent writes
   its first transcript line, which Claude does not do until the first turn. `sup
   ps` covers that window; the two listings are briefly inconsistent.

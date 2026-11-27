@@ -356,3 +356,38 @@ creates one, `sup add` requires one. `sup ps` shows which are open.
 **Logs grow forever.** They do. `sup start`/`sup add` truncate the log for that
 ref, and `sup prune` drops the logs of agents that are no longer running.
 There's no rotation.
+
+---
+
+## Releasing
+
+For whoever maintains this. The version lives in one place — `VERSION` near the
+top of `sup`, which `sup --version` prints — so a release is: make the three
+places agree, then tag.
+
+```bash
+# 1. bump VERSION in sup, add a "## 0.3.0 — <date>" section to CHANGELOG.md
+# 2. commit and push
+./release.sh --dry-run          # run every check, change nothing
+./release.sh                    # tag, push the tag, publish the release
+```
+
+`release.sh` doesn't edit anything — writing the version and the changelog is
+the part worth doing by hand. What it does is refuse to cut a release that would
+be wrong: the version you asked for must match what `sup` reports, the changelog
+must have a section for it with something in it, the tree must be clean, HEAD
+must already be pushed (or the tag points at a commit GitHub hasn't got), and
+the tag must not exist here or on the remote. Then it prints the notes it's
+about to publish and asks before anything leaves the machine.
+
+The GitHub release gets the changelog section as its body and `sup` itself as an
+asset, which is what makes this work without cloning:
+
+```bash
+curl -L https://github.com/nuxion/sup/releases/latest/download/sup \
+  -o ~/.local/bin/sup && chmod +x ~/.local/bin/sup
+```
+
+Flags: `--draft` to look at it before publishing, `--no-github` to tag without
+publishing, `--yes` to skip the confirmation, `0.3.0` to state the version
+explicitly and have it checked rather than assumed.
