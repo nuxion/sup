@@ -7,6 +7,8 @@
     sup logs -f              # every agent, docker-compose style
     sup logs develop -f      # one session
     sup attach develop:pr-review
+    sup screen develop       # what its pane shows now, e.g. a permission prompt
+    sup send develop --key 1 # answer it without attaching
     sup stop develop:pr-review
     sup prune                # forget agents that are no longer running
     sup history ls           # every session on this machine, sup's or not
@@ -25,6 +27,7 @@ ago, in a terminal that is long gone — by reading their transcripts.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -37,7 +40,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 HOME = Path(os.environ.get("SUP_HOME", Path.home() / ".sup"))
 LOGS = HOME / "logs"
@@ -48,7 +51,7 @@ PREFIX = os.environ.get("SUP_TMUX", "sup")
 DEFAULT_WINDOW = "main"
 
 COLORS = ["\033[36m", "\033[32m", "\033[33m", "\033[35m", "\033[34m", "\033[31m"]
-CYAN, GREEN, YELLOW = "\033[36m", "\033[32m", "\033[33m"
+CYAN, GREEN, YELLOW, RED = "\033[36m", "\033[32m", "\033[33m", "\033[31m"
 DIM, BOLD, RESET = "\033[2m", "\033[1m", "\033[0m"
 ICON = {"starting": ".", "idle": ".", "working": "*", "blocked": "!", "done": "+",
         "gone": "x", "error": "x"}
@@ -421,7 +424,11 @@ def confirm_submitted(target: str, text: str) -> bool:
 
 def spawn(session: str, window: str, a, new_session: bool) -> None:
     """Create the tmux window, launch the agent in it, type the prompt."""
-    # Resolved first: the editor may abort, and nothing should exist by then.
+    # Checked and resolved first: the editor may abort, and nothing should
+    # exist by then.
+    if a.permission_mode and a.agent != "claude":
+        sys.exit(f"--permission-mode is a claude flag; {a.agent} has no "
+                 f"permission prompts to skip")
     prompt = resolve_prompt(a)
     cwd = str(Path(a.cwd).expanduser().resolve())
     path = log_path(session, window)
@@ -430,6 +437,8 @@ def spawn(session: str, window: str, a, new_session: bool) -> None:
 
     if a.agent == "claude":
         launch = f"claude --settings {claude_settings()}"
+        if a.permission_mode:
+            launch += f" --permission-mode {a.permission_mode}"
     elif a.agent == "pi":
         launch = f"pi -e {pi_extension()}"
     else:
@@ -450,8 +459,9 @@ def spawn(session: str, window: str, a, new_session: bool) -> None:
 
     target = f"{ts}:{window}"
     tmux("send-keys", "-t", target, launch, "Enter", check=True)
+    mode = {"permission_mode": a.permission_mode} if a.permission_mode else {}
     append(path, "starting", f"{a.agent} in {cwd}", agent=a.agent, cwd=cwd,
-           sup=VERSION)
+           sup=VERSION, **mode)
 
     if prompt:
         time.sleep(a.delay)
@@ -616,6 +626,68 @@ def cmd_attach(a) -> None:
     if window is not None:
         tmux("select-window", "-t", target)
     os.execvp("tmux", ["tmux", "attach", "-t", ts])
+
+
+# Claude's spinner glyphs: they animate on a screen that otherwise holds still.
+SPINNER = str.maketrans("", "", "·✢✳✶✻✽")
+CHANGED = 3  # exit code of `send --expect` when the screen moved
+
+
+def capture(session: str, window: str) -> str:
+    """The pane's visible text, trailing blank lines dropped.
+
+    The viewport is all there is for a full-screen TUI, and a pending question
+    is always on it.
+    """
+    if window not in (live_windows(session) or set()):
+        sys.exit(f"no agent '{session}:{window}' — sup ps")
+    r = tmux("capture-pane", "-p", "-t", f"{tmux_session(session)}:{window}",
+             capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(r.stderr.strip() or "capture-pane failed")
+    return "\n".join(l.rstrip() for l in r.stdout.splitlines()).rstrip("\n")
+
+
+def fingerprint(screen: str) -> str:
+    """Which question is on screen, not which frame: digits (timers, token
+    counts) and spinner glyphs are left out, so a prompt that is still waiting
+    keeps its fingerprint while one that was replaced does not."""
+    norm = "".join("0" if c.isdigit() else c for c in screen.translate(SPINNER))
+    return hashlib.sha256(norm.encode()).hexdigest()[:12]
+
+
+def cmd_screen(a) -> None:
+    session, window = parse_ref(a.ref, DEFAULT_WINDOW)
+    screen = capture(session, window)
+    if a.json:
+        print(json.dumps({"ref": f"{session}:{window}", "screen": screen,
+                          "fingerprint": fingerprint(screen)}))
+    else:
+        print(screen)
+        print(f"{DIM}fingerprint {fingerprint(screen)}{RESET}", file=sys.stderr)
+
+
+def cmd_send(a) -> None:
+    """Type into the agent's pane: text first (literally), then keys.
+
+    With --expect, only if the screen still is the one the caller read, so an
+    answer never lands on a question that replaced the one it was meant for.
+    """
+    session, window = parse_ref(a.ref, DEFAULT_WINDOW)
+    if not a.text and not a.key:
+        sys.exit("nothing to send — --text and/or --key")
+    if a.expect:
+        now = fingerprint(capture(session, window))
+        if now != a.expect:
+            print(f"the screen changed (fingerprint {now}, expected {a.expect}) "
+                  f"— nothing sent; sup screen {session}:{window}", file=sys.stderr)
+            sys.exit(CHANGED)
+    target = f"{tmux_session(session)}:{window}"
+    if a.text:
+        tmux("send-keys", "-t", target, "-l", a.text, check=True)
+    for key in a.key or []:
+        tmux("send-keys", "-t", target, key, check=True)
+    print(f"sent to {session}:{window}")
 
 
 def cmd_stop(a) -> None:
@@ -1363,7 +1435,88 @@ def hist_pick(a) -> None:
 
 
 
+# ---------------------------------------------------------------- status line
+
+CONTEXT_WINDOW = 200_000
+STATUS_DUMP = HOME / "status.json"
+
+
+def context_used(payload: dict) -> int | None:
+    """Tokens the model saw on its last turn: what is loaded right now.
+
+    Newer Claude Code versions hand it over in `context_window.current_usage`;
+    otherwise it's the newest main-thread assistant `usage` in the transcript
+    (subagents' turns are sidechains and have their own context)."""
+    cur = (payload.get("context_window") or {}).get("current_usage")
+    usages = [cur] if cur else []
+    if not usages and payload.get("transcript_path"):
+        path = Path(payload["transcript_path"])
+        if path.is_file():
+            usages = [e["message"]["usage"] for e in tail_lines(path)
+                      if e.get("type") == "assistant" and not e.get("isSidechain")
+                      and isinstance(e.get("message"), dict)
+                      and e["message"].get("usage")]
+    if not usages:
+        return None
+    u = usages[-1]
+    return sum(u.get(k) or 0 for k in
+               ("input_tokens", "cache_read_input_tokens",
+                "cache_creation_input_tokens"))
+
+
+def window_of(payload: dict) -> int:
+    size = (payload.get("context_window") or {}).get("context_window_size")
+    if size:
+        return int(size)
+    model = payload.get("model") or {}
+    tag = f"{model.get('id', '')}{model.get('display_name', '')}"
+    return 1_000_000 if "[1m]" in tag else CONTEXT_WINDOW
+
+
+def kilo(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}".rstrip("0").rstrip(".") + "M"
+    if n >= 1000:
+        return f"{n / 1000:.1f}".removesuffix(".0") + "k"
+    return str(n)
+
+
+def hist_status(a) -> None:
+    """Claude Code pipes a JSON payload on stdin after each turn and shows
+    the first line we print. Never fail: a broken status line is worse than
+    an empty one."""
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    if a.dump:
+        STATUS_DUMP.parent.mkdir(parents=True, exist_ok=True)
+        STATUS_DUMP.write_text(json.dumps(payload, indent=2))
+
+    parts = []
+    model = (payload.get("model") or {}).get("display_name")
+    if model:
+        parts.append(f"{CYAN}{model}{RESET}")
+    used, window = context_used(payload), window_of(payload)
+    if used is None:
+        parts.append(f"{DIM}ctx -{RESET}")
+    else:
+        pct = 100 * used / window
+        color = GREEN if pct < 50 else YELLOW if pct < 80 else RED
+        parts.append(f"ctx {color}{kilo(used)}{RESET}{DIM}/{kilo(window)}{RESET} "
+                     f"{color}{pct:.0f}%{RESET}")
+    cwd = (payload.get("workspace") or {}).get("current_dir") or payload.get("cwd")
+    if cwd:
+        parts.append(f"{DIM}{_tilde(cwd)}{RESET}")
+    print(f" {DIM}·{RESET} ".join(parts))
+
+
 # ---------------------------------------------------------------------- main
+
+# claude --permission-mode; passed through as is.
+PERMISSION_MODES = ["manual", "acceptEdits", "auto", "plan", "dontAsk",
+                    "bypassPermissions"]
+
 
 def add_launch_flags(s) -> None:
     s.add_argument("task", nargs="?", metavar='"<task>"',
@@ -1380,6 +1533,9 @@ def add_launch_flags(s) -> None:
     s.add_argument("-e", "--env", action="append", metavar="K=V",
                    help="environment for this agent; repeatable "
                         "(e.g. -e PORT=4001)")
+    s.add_argument("--permission-mode", choices=PERMISSION_MODES, metavar="MODE",
+                   help="claude's permission mode, so it asks less or nothing: "
+                        f"{', '.join(PERMISSION_MODES)} (default: claude's own)")
     s.add_argument("--delay", type=float, default=2.0, metavar="SECONDS",
                    help="wait before typing the task (default: 2.0)")
 
@@ -1490,6 +1646,36 @@ Detach with the usual tmux key (ctrl-b d) — the agent keeps running.""")
                         "window to land on")
     s.set_defaults(fn=cmd_attach)
 
+    s = parser("screen", "show what an agent's pane shows now", """\
+The visible screen as text, and its fingerprint for `sup send --expect`.
+
+examples:
+  sup screen develop:pr-review
+  sup screen develop --json     # {"ref", "screen", "fingerprint"}""")
+    s.add_argument("ref", metavar="session[:agent]",
+                   help="agent to read (default agent: main)")
+    s.add_argument("--json", action="store_true", help="one JSON object")
+    s.set_defaults(fn=cmd_screen)
+
+    s = parser("send", "type into an agent's pane", f"""\
+Answers a blocked agent without attaching: --text is typed literally, then
+each --key is pressed (tmux key names: 1, Enter, Escape, Up, Down, Tab, …).
+With --expect, nothing is sent unless the screen still has that fingerprint
+(exit {CHANGED} otherwise).
+
+examples:
+  sup screen develop                            # read the question first
+  sup send develop --expect 3f2a9c01e4b7 --key 1
+  sup send develop --text "use the staging db" --key Enter""")
+    s.add_argument("ref", metavar="session[:agent]",
+                   help="agent to type into (default agent: main)")
+    s.add_argument("--text", metavar="TEXT", help="typed literally, first")
+    s.add_argument("--key", action="append", metavar="KEY",
+                   help="a key to press after the text; repeatable")
+    s.add_argument("--expect", metavar="FINGERPRINT",
+                   help="send only if the screen still has this fingerprint")
+    s.set_defaults(fn=cmd_send)
+
     s = parser("stop", "kill agents or whole sessions", """\
 examples:
   sup stop develop:pr-review    # one agent
@@ -1542,7 +1728,8 @@ examples:
   sup history show 3            # read the tail of one
   sup history resume 3          # pick it back up where you left off
   sup history grep "flaky test" # which session was that in?
-  sup history pick              # fzf, then resume""")
+  sup history pick              # fzf, then resume
+  sup history status            # Claude Code status line (reads stdin)""")
     hist.set_defaults(fn=lambda a, _p=hist: _p.print_help())
     hsub = hist.add_subparsers(dest="hcmd", metavar="<command>")
 
@@ -1611,6 +1798,17 @@ examples:
     s = hparser("pick", "fzf over sessions, then resume")
     add_history_filters(s)
     s.set_defaults(fn=hist_pick, fork=False, force=False, dry_run=False, rest=[])
+
+    s = hparser("status", "Claude Code status line: context tokens loaded", """\
+Reads the JSON payload Claude Code pipes on stdin after each turn and prints
+one line: model, how much context is loaded, and the working directory.
+
+Wire it up in ~/.claude/settings.json:
+  "statusLine": {"type": "command", "command": "sup history status"}""")
+    s.add_argument("--dump", action="store_true",
+                   help=f"also save the payload Claude Code sends to "
+                        f"{_tilde(str(STATUS_DUMP))}")
+    s.set_defaults(fn=hist_status)
 
     s = hparser("where", "which pane or terminal each running agent is in", """\
 Read off the process table, not the transcripts — nothing here is inferred.""")

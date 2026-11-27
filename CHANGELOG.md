@@ -8,6 +8,41 @@ it already claimed to". What counts as a breaking change, once there is a 1.0:
 the ref grammar, the log record's existing fields, `$SUP_LOG`, and the exit
 status of anything scriptable.
 
+## 0.3.0 — 2026-11-27
+
+Three things an agent needs to be driven by something other than a person at a
+terminal, and the one piece of `sesh` that `sup history` hadn't absorbed yet.
+
+```
+sup screen develop --json       # {"ref", "screen", "fingerprint"}
+sup send develop --expect 3f2a9c01e4b7 --key 1
+sup start develop "…" --permission-mode acceptEdits
+sup history status              # Claude Code status line
+```
+
+- Added: `sup screen <ref>`, the agent's pane as text. `--json` gives one
+  object — `{"ref", "screen", "fingerprint"}` — for callers that would
+  otherwise parse the pretty output.
+- Added: `sup send <ref> --text/--key`, typing into a pane without attaching:
+  `--text` literally and first, then each `--key` in order, by tmux key name.
+  `sup ps` says an agent is blocked; this is what answers it.
+- Added: `sup send --expect <fingerprint>`, which sends only if the screen is
+  still the one the caller read, and exits `3` if it moved — so an answer never
+  lands on the question that replaced the one it was meant for. The fingerprint
+  ignores digits and spinner glyphs, so a question still waiting keeps it while
+  a question replaced does not.
+- Added: `--permission-mode` on `start` and `add`, passed through to `claude
+  --permission-mode`, and recorded on the `starting` log line. It's a claude
+  flag, so pairing it with `--agent pi` is an error rather than a silent no-op.
+- Added: `sup history status`, the Claude Code status line — model, context
+  loaded against the window, directory — read from the payload Claude Code
+  pipes on stdin, or from the transcript when the payload doesn't carry usage.
+  This was `sesh status`, the last thing `sesh` did that `sup history` didn't,
+  so a `statusLine` pointing at `sesh` can now point at `sup history status`.
+  It never fails: no payload, bad JSON or an unreadable transcript prints
+  `ctx -`, because a broken status line is worse than an empty one. `--dump`
+  saves the payload to `~/.sup/status.json`.
+
 ## 0.2.0 — 2026-11-27
 
 **`sup history`** — every session on the machine, live or finished, read from

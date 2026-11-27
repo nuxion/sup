@@ -110,7 +110,16 @@ Useful flags, on both `start` and `add`:
 | `--agent claude\|pi` | which CLI to run (default `claude`) |
 | `--cwd <dir>` | where it runs; any directory, git or not |
 | `-e K=V` | environment for that agent — repeatable |
+| `--permission-mode <mode>` | claude's permission mode, so it asks less or nothing |
 | `--delay <s>` | wait before typing the task (default 2) |
+
+`--permission-mode` is passed straight through to `claude --permission-mode`:
+`manual`, `acceptEdits`, `auto`, `plan`, `dontAsk`, `bypassPermissions`. With no
+flag you get claude's own default, which means an unattended agent will sit
+`blocked` the first time it wants to run something. It's a claude flag, so
+`--agent pi --permission-mode …` is an error rather than a silent no-op, and the
+mode is recorded on the `starting` line of the log so a log says what the agent
+was allowed to do.
 
 `-e` matters more than it looks. Agents in different directories still share
 ports and databases, so if three of them each start a dev server, give them
@@ -159,6 +168,44 @@ Works from inside tmux too — including from within a `sup` session itself.
 `tmux attach` refuses to nest, so when `$TMUX` is set `sup` uses `switch-client`
 to move your existing client instead. Attaching to something that isn't running
 tells you so rather than dumping a tmux error.
+
+### Answer a blocked agent without attaching
+
+`sup ps` tells you an agent is `blocked`, but not what it's asking. `screen`
+prints the pane as text, and `send` types into it — so a permission prompt can
+be answered from a script, or from another agent, without a terminal.
+
+```bash
+sup screen develop                            # the question, as text
+sup send develop --key 1                      # answer it
+sup send develop --text "use the staging db" --key Enter
+```
+
+`--text` is typed literally and first; each `--key` is pressed after it, in
+order, using tmux key names (`1`, `Enter`, `Escape`, `Up`, `Tab`, `C-u`, …).
+Passing neither is an error.
+
+The catch with answering a screen you read a moment ago is that the agent may
+have moved on, and a bare `1` would then land on whatever question replaced it.
+So `screen` also prints a fingerprint, and `send --expect` refuses to type
+unless the screen still has it:
+
+```bash
+$ sup screen develop --json
+{"ref": "develop:main", "screen": "…", "fingerprint": "3f2a9c01e4b7"}
+
+$ sup send develop --expect 3f2a9c01e4b7 --key 1
+sent to develop:main
+```
+
+If the screen moved, nothing is sent and `send` exits `3` so a caller can tell
+that apart from a real failure. The fingerprint ignores digits and spinner
+glyphs, so a question that is merely still waiting — with its timer and token
+count ticking — keeps the same fingerprint, while a question that was actually
+replaced does not.
+
+`--json` on `screen` is the shape to build on: `{"ref", "screen",
+"fingerprint"}`, one object, nothing to parse out of the pretty output.
 
 ### Stop
 
@@ -219,6 +266,7 @@ sup history resume 3            # pick it back up where you left off
 sup history resume 3 --fork     # branch, leaving the original intact
 sup history pick                # fzf with a preview, then resume
 sup history where               # which pane each running agent is in
+sup history status              # Claude Code status line; reads stdin
 ```
 
 An index means the row of the last listing, so `resume 3` refers to the
@@ -241,6 +289,43 @@ It searches what you and the agent said, the commands it ran, and the output it
 got back. A row with no snippet matched elsewhere in the file — a path, a diff —
 which still answers "did this session touch that?". Results are a listing, so
 `sup history show 2` reads the second hit.
+
+#### Claude Code's status line: `sup history status`
+
+The same transcript reading, pointed at the session you're sitting in. Claude
+Code pipes a JSON payload on stdin after each turn and shows the first line a
+command prints:
+
+```bash
+$ echo '{"model":{"display_name":"Opus 5 (1M)","id":"claude-opus-5[1m]"}}' \
+    | sup history status
+Opus 5 (1M) · ctx 79.2k/1M 8%
+```
+
+Wire it up in `~/.claude/settings.json`:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "sup history status",
+    "refreshInterval": 5
+  }
+}
+```
+
+It shows the model, how much context is loaded, and the directory — green under
+50%, yellow under 80%, red above. "Loaded" is the tokens the model actually saw
+on its last turn: newer Claude Code versions hand that over in the payload, and
+otherwise it's read off the newest main-thread assistant turn in the transcript,
+skipping subagent sidechains since those carry their own context. The window is
+taken from the payload when it's there, and inferred from a `[1m]` model id when
+it isn't.
+
+It never fails. A missing payload, malformed JSON or an unreadable transcript
+prints `ctx -` rather than an error, because a broken status line is worse than
+an empty one. `--dump` writes the payload Claude Code sent to
+`~/.sup/status.json`, which is how you find out what a new version added.
 
 ---
 
