@@ -9,24 +9,35 @@
     sup attach develop:pr-review
     sup stop develop:pr-review
     sup prune                # forget agents that are no longer running
+    sup history ls           # every session on this machine, sup's or not
+    sup history resume 3     # pick a finished one back up
 
 Agents live in tmux windows, grouped into sessions. A ref is `session` or
 `session:window`; a bare session means "the default window", which is `main`.
 
 No daemon, no config file. State lives in one JSONL log per agent; the agents
 append to it via their own hook/extension mechanisms.
+
+`sup ps` shows the agents sup started. `sup history` shows every session the
+agents wrote down for themselves — including ones you started by hand, weeks
+ago, in a terminal that is long gone — by reading their transcripts.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
+
+VERSION = "0.2.0"
 
 HOME = Path(os.environ.get("SUP_HOME", Path.home() / ".sup"))
 LOGS = HOME / "logs"
@@ -37,9 +48,29 @@ PREFIX = os.environ.get("SUP_TMUX", "sup")
 DEFAULT_WINDOW = "main"
 
 COLORS = ["\033[36m", "\033[32m", "\033[33m", "\033[35m", "\033[34m", "\033[31m"]
+CYAN, GREEN, YELLOW = "\033[36m", "\033[32m", "\033[33m"
 DIM, BOLD, RESET = "\033[2m", "\033[1m", "\033[0m"
 ICON = {"starting": ".", "idle": ".", "working": "*", "blocked": "!", "done": "+",
         "gone": "x", "error": "x"}
+
+
+# ------------------------------------------------------------------ formatting
+
+def clip(text: str, width: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def ago(ts: float) -> str:
+    s = max(0, int(time.time() - ts))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h"
+    return f"{s // 86400}d"
+
 
 # ------------------------------------------------------------------- refs
 
@@ -164,24 +195,37 @@ def claude_settings() -> Path:
 # ----------------------------------------------------------------- pi adapter
 
 PI_EXTENSION = '''// Written by sup. Appends pi lifecycle events to $SUP_LOG.
+// session_id is what lets `sup history` join a transcript to this agent; pi
+// hands it over as ctx.sessionManager.getSessionId(). It changes under /new,
+// /resume and /fork, which re-fire session_start — so it is written on every
+// event and the last one in the log wins.
 import fs from "node:fs";
 export default (pi: any) => {
   const file = process.env.SUP_LOG;
   if (!file) return;
-  const w = (state: string, msg: string) =>
-    fs.appendFileSync(file, JSON.stringify({ ts: Date.now() / 1000, state, msg }) + "\\n");
-  pi.on("session_start", () => w("idle", "session started"));
-  pi.on("agent_start", () => w("working", "turn started"));
-  pi.on("tool_call", (event: any) => {
+  const sid = (ctx: any) => {
+    try {
+      return ctx?.sessionManager?.getSessionId?.() ?? undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const w = (state: string, msg: string, ctx?: any) =>
+    fs.appendFileSync(file, JSON.stringify({
+      ts: Date.now() / 1000, state, msg, session_id: sid(ctx),
+    }) + "\\n");
+  pi.on("session_start", (_event: any, ctx: any) => w("idle", "session started", ctx));
+  pi.on("agent_start", (_event: any, ctx: any) => w("working", "turn started", ctx));
+  pi.on("tool_call", (event: any, ctx: any) => {
     let preview = "";
     try {
       preview = JSON.stringify(event.input ?? {}) ?? "";
     } catch {
       preview = "[unserializable]";
     }
-    w("working", `${event.toolName ?? "tool"} ${preview.slice(0, 100)}`.trim());
+    w("working", `${event.toolName ?? "tool"} ${preview.slice(0, 100)}`.trim(), ctx);
   });
-  pi.on("agent_settled", () => w("done", "settled"));
+  pi.on("agent_settled", (_event: any, ctx: any) => w("done", "settled", ctx));
 };
 '''
 
@@ -406,7 +450,8 @@ def spawn(session: str, window: str, a, new_session: bool) -> None:
 
     target = f"{ts}:{window}"
     tmux("send-keys", "-t", target, launch, "Enter", check=True)
-    append(path, "starting", f"{a.agent} in {cwd}", agent=a.agent, cwd=cwd)
+    append(path, "starting", f"{a.agent} in {cwd}", agent=a.agent, cwd=cwd,
+           sup=VERSION)
 
     if prompt:
         time.sleep(a.delay)
@@ -637,6 +682,687 @@ def cmd_prune(a) -> None:
     print(f"pruned {n} agent{'' if n == 1 else 's'}")
 
 
+# =============================================================== sup history
+# Everything below reads the transcripts the agents keep for themselves —
+# ~/.claude/projects and ~/.pi/agent/sessions — rather than sup's own logs. It
+# sees every session on the machine, including ones started by hand, in a
+# terminal that is long gone. Nothing here writes to a transcript.
+
+CLAUDE_PROJECTS = Path(os.environ.get("CLAUDE_HOME", Path.home() / ".claude")) / "projects"
+PI_SESSIONS = Path(os.environ.get("PI_HOME", Path.home() / ".pi")) / "agent" / "sessions"
+HIST_CACHE = HOME / "history-last.json"
+
+HIST_ICON = {"live": "*", "finished": "+"}
+HIST_COLOR = {"live": GREEN, "finished": DIM}
+
+HEAD_BYTES = 64 * 1024   # enough to find cwd on any transcript
+TAIL_BYTES = 256 * 1024  # enough to find the newest title and prompt
+MAX_SCAN = 5000          # don't walk an unbounded tree
+
+# Transcripts quote captured terminal output verbatim, escapes included — those
+# have to come out before a snippet is printed or they repaint the row.
+ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|[\x00-\x08\x0b-\x1f\x7f]")
+
+
+# ------------------------------------------------------------------ bounded io
+
+def head_lines(path: Path, limit: int = HEAD_BYTES):
+    """First whole JSON lines of a file, without reading a 2MB transcript."""
+    with open(path, "rb") as f:
+        blob = f.read(limit)
+    for line in blob.split(b"\n")[:-1]:
+        try:
+            yield json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            pass
+
+
+def tail_lines(path: Path, limit: int = TAIL_BYTES):
+    """Last whole JSON lines. The first line is dropped — it's usually a
+    fragment, since we seek to a byte offset rather than a line boundary."""
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        if size > limit:
+            f.seek(size - limit)
+            f.readline()
+        blob = f.read()
+    for line in blob.split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            yield json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            pass
+
+
+# ------------------------------------------------------------------- discovery
+
+@dataclass
+class Transcript:
+    """One session as the agent wrote it down. Not a sup session — those are
+    tmux sessions holding agents, and `sup ps` lists those."""
+    agent: str
+    sid: str
+    path: Path
+    cwd: str
+    title: str
+    mtime: float
+    size: int
+    state: str = "finished"
+    where: str = ""        # tmux target or terminal, when it can be pinned down
+    sup_ref: str = ""      # session:agent, when sup is the one that started it
+
+    @property
+    def short(self) -> str:
+        return self.sid[:8]
+
+
+def scan_claude() -> list[Transcript]:
+    """~/.claude/projects/<slug>/<uuid>.jsonl — one file per session.
+
+    The slug is the cwd with '/' and '.' flattened to '-', which is lossy, so
+    the real cwd is read out of the transcript instead of un-slugged.
+    """
+    out = []
+    if not CLAUDE_PROJECTS.exists():
+        return out
+    for path in sorted(CLAUDE_PROJECTS.glob("*/*.jsonl"))[:MAX_SCAN]:
+        try:
+            st = path.stat()
+            if not st.st_size:
+                continue
+            cwd = ""
+            for rec in head_lines(path):
+                if rec.get("cwd"):
+                    cwd = rec["cwd"]
+                    break
+            title, prompt, first_user = "", "", ""
+            for rec in tail_lines(path):
+                t = rec.get("type")
+                if t == "ai-title" and rec.get("aiTitle"):
+                    title = rec["aiTitle"]          # Claude names its own sessions
+                elif t == "last-prompt" and rec.get("lastPrompt"):
+                    prompt = rec["lastPrompt"]
+                elif t == "user" and not first_user:
+                    first_user = _text_of(rec.get("message", {}))
+            out.append(Transcript(
+                agent="claude", sid=path.stem, path=path,
+                cwd=cwd or _unslug(path.parent.name),
+                title=title or prompt or first_user or "(no title)",
+                mtime=st.st_mtime, size=st.st_size,
+            ))
+        except OSError:
+            continue
+    return out
+
+
+def scan_pi() -> list[Transcript]:
+    """~/.pi/agent/sessions/<slug>/<timestamp>_<uuid>.jsonl."""
+    out = []
+    if not PI_SESSIONS.exists():
+        return out
+    for path in sorted(PI_SESSIONS.glob("*/*.jsonl"))[:MAX_SCAN]:
+        try:
+            st = path.stat()
+            if not st.st_size:
+                continue
+            sid, cwd = path.stem.partition("_")[2] or path.stem, ""
+            for rec in head_lines(path):
+                if rec.get("type") == "session":
+                    sid, cwd = rec.get("id", sid), rec.get("cwd", "")
+                    break
+            title = ""
+            for rec in head_lines(path):
+                if rec.get("type") == "message":
+                    msg = rec.get("message", {})
+                    if msg.get("role") == "user":
+                        title = _text_of(msg)
+                        break
+            out.append(Transcript(
+                agent="pi", sid=sid, path=path, cwd=cwd or _unslug(path.parent.name),
+                title=title or "(no title)", mtime=st.st_mtime, size=st.st_size,
+            ))
+        except OSError:
+            continue
+    return out
+
+
+def _text_of(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                return part.get("text", "")
+    return ""
+
+
+def _unslug(slug: str) -> str:
+    """Last resort only — '-' is ambiguous, so this guesses."""
+    return "/" + slug.lstrip("-").replace("-", "/")
+
+
+# -------------------------------------------------------------------- liveness
+
+TERMINALS = {"kitty", "alacritty", "konsole", "foot", "ghostty", "wezterm",
+             "xterm", "urxvt", "st", "gnome-terminal-", "xfce4-terminal"}
+
+
+@dataclass
+class Proc:
+    agent: str
+    pid: int
+    cwd: str
+    tty: str
+    where: str
+    ref: str = ""          # session:agent, if this pane is one of sup's
+
+
+def tmux_panes() -> dict[str, tuple[str, str]]:
+    """tty -> (pane target, sup ref or ""). tmux already knows this; just ask.
+
+    Not routed through `tmux()`: that exits when tmux is missing, which is the
+    right answer for `sup start` and the wrong one for a read-only listing.
+    """
+    if not shutil.which("tmux"):
+        return {}
+    r = subprocess.run(
+        ["tmux", "list-panes", "-a", "-F",
+         "#{pane_tty}\t#{session_name}:#{window_index}.#{pane_index}\t"
+         "#{session_name}\t#{window_name}"],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        return {}                                  # no server running
+    panes = {}
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4 or not parts[0]:
+            continue
+        tty, target, sess, window = parts
+        head, sep, name = sess.partition("/")
+        ref = f"{name}:{window}" if sep and head == PREFIX else ""
+        panes[tty] = (target, ref)
+    return panes
+
+
+def proc_tty(pid: int) -> str:
+    """The controlling terminal, read off fd 0."""
+    try:
+        dev = os.readlink(f"/proc/{pid}/fd/0")
+        return dev if dev.startswith("/dev/") else ""
+    except OSError:
+        return ""
+
+
+def terminal_of(pid: int) -> str:
+    """Walk up to the terminal emulator, for agents not running under tmux."""
+    seen = 0
+    while pid > 1 and seen < 20:
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            ppid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            return ""
+        if comm in TERMINALS:
+            return comm
+        pid, seen = ppid, seen + 1
+    return ""
+
+
+def agent_procs() -> list[Proc]:
+    """Every running claude/pi, and where it is."""
+    panes, procs = tmux_panes(), []
+    for agent in ("claude", "pi"):
+        try:
+            pids = subprocess.run(["pgrep", "-x", agent], capture_output=True,
+                                  text=True).stdout.split()
+        except FileNotFoundError:
+            continue
+        for raw in pids:
+            pid = int(raw)
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                continue                           # exited between pgrep and now
+            tty = proc_tty(pid)
+            where, ref = panes.get(tty, ("", ""))
+            if not where:
+                term = terminal_of(pid)
+                short = tty.replace("/dev/", "") if tty else "no tty"
+                where = f"{term}({short})" if term else short
+            procs.append(Proc(agent, pid, cwd, tty, where, ref))
+    return procs
+
+
+def sup_index() -> dict[str, dict]:
+    """session id -> {ref, live} for the agents sup started.
+
+    This is the link sup has and the transcripts don't: the Claude hook payload
+    and pi's extension context both carry the session id, and `relay` writes it
+    into the agent's log. Wherever this answers, liveness and location are known
+    rather than inferred.
+
+    Last id in the log wins — a /clear, /new or /resume starts a fresh session
+    in the same window, and the newest is the one that window is sitting in.
+    """
+    running = live()
+    out = {}
+    for session, window in known_agents():
+        sid = ""
+        try:
+            with open(log_path(session, window)) as f:
+                for line in f:
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if rec.get("session_id"):
+                        sid = rec["session_id"]
+        except OSError:
+            continue
+        if sid:
+            out[sid] = {"ref": f"{session}:{window}",
+                        "live": running is None or (session, window) in running}
+    return out
+
+
+def mark_live(sessions: list[Transcript]) -> None:
+    """A transcript is live if its agent is still running.
+
+    For sup's own agents that is a lookup. For the rest it has to be inferred:
+    no agent writes an "ended" marker, and no process carries its session id in
+    argv, environ or open fds, so the running agents are counted per cwd and
+    that many of the most-recently-written transcripts are called live.
+
+    The location is only recorded when it is certain — one running agent in that
+    directory means one possible pane. With several, `where` is left blank
+    rather than guessed; `sup history where` lists the candidates instead.
+    """
+    index = sup_index()
+    for s in sessions:
+        got = index.get(s.sid)
+        if got:
+            s.sup_ref = got["ref"]
+            s.state = "live" if got["live"] else "finished"
+
+    # sup's own panes are already accounted for by ref. Counting them again
+    # would call some unrelated transcript live for every agent sup started.
+    groups: dict[tuple[str, str], list[Proc]] = {}
+    for proc in agent_procs():
+        if proc.ref:
+            continue
+        groups.setdefault((proc.agent, proc.cwd), []).append(proc)
+    for key, procs in groups.items():
+        same = sorted((s for s in sessions
+                       if (s.agent, s.cwd) == key and not s.sup_ref),
+                      key=lambda s: s.mtime, reverse=True)
+        for s in same[:len(procs)]:
+            s.state = "live"
+        if len(procs) == 1 and same:
+            same[0].where = procs[0].where
+
+
+def hist_collect(a) -> list[Transcript]:
+    sessions = []
+    if a.agent in ("all", "claude"):
+        sessions += scan_claude()
+    if a.agent in ("all", "pi"):
+        sessions += scan_pi()
+    mark_live(sessions)
+
+    if not getattr(a, "all_projects", False):
+        roots = [str(Path(p).expanduser().resolve()) for p in (a.project or [os.getcwd()])]
+        sessions = [s for s in sessions
+                    if any(s.cwd == r or s.cwd.startswith(r + "/") for r in roots)]
+    if getattr(a, "title", None):
+        needle = a.title.lower()
+        sessions = [s for s in sessions
+                    if needle in s.title.lower() or needle in s.sid]
+    return sorted(sessions, key=lambda s: s.mtime, reverse=True)
+
+
+# --------------------------------------------------------------- selection
+
+def save_last(sessions: list[Transcript]) -> None:
+    """`sup history resume 3` needs to mean what `sup history ls` just printed."""
+    HIST_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    HIST_CACHE.write_text(json.dumps([
+        s.__dict__ | {"path": str(s.path)} for s in sessions
+    ]))
+
+
+def load_last() -> list[Transcript]:
+    try:
+        return [Transcript(**(r | {"path": Path(r["path"])}))
+                for r in json.loads(HIST_CACHE.read_text())]
+    except (OSError, json.JSONDecodeError, TypeError):
+        return []
+
+
+def hist_select(token: str, a) -> Transcript:
+    """An index into the last listing, or any unambiguous id prefix."""
+    if token.isdigit():
+        listing = load_last()
+        idx = int(token) - 1
+        if not listing:
+            sys.exit("no listing to index into — run `sup history ls` first")
+        if not 0 <= idx < len(listing):
+            sys.exit(f"index {token} out of range (1..{len(listing)})")
+        return listing[idx]
+
+    pool = load_last() or hist_collect(a)
+    hits = [s for s in pool if s.sid.startswith(token)]
+    if not hits:
+        pool = hist_collect(argparse.Namespace(agent="all", all_projects=True,
+                                               project=None, title=None,
+                                               number=10**6))
+        hits = [s for s in pool if s.sid.startswith(token)]
+    if not hits:
+        sys.exit(f"no session matching {token!r}")
+    if len(hits) > 1:
+        print(f"{token!r} is ambiguous:", file=sys.stderr)
+        for s in hits[:10]:
+            print(f"  {s.short}  {clip(s.title, 60)}", file=sys.stderr)
+        sys.exit(1)
+    return hits[0]
+
+
+# --------------------------------------------------------------------- search
+
+def all_lines(path: Path):
+    """Whole file. Only ever called on files ripgrep already said contain a hit."""
+    with open(path, "rb") as f:
+        for line in f:
+            try:
+                yield json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                pass
+
+
+def parts_of(message: dict, role: str):
+    """(who, text) for each text part of a message.
+
+    Tool results are carried inside *user* messages, so attributing them to the
+    user would be wrong — they come back as "tool" instead. Searching only the
+    first part would also miss whatever was said after a tool call.
+    """
+    content = message.get("content")
+    if isinstance(content, str):
+        yield role, content
+        return
+    if not isinstance(content, list):
+        return
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind == "text":
+            yield role, part.get("text", "")
+        elif kind == "tool_use":
+            # the command itself: "which session ran this?" is a real question
+            args = part.get("input")
+            if isinstance(args, dict):
+                yield "ran", " ".join(str(v) for v in args.values()
+                                      if isinstance(v, (str, int, float)))
+        elif kind == "tool_result":
+            inner = part.get("content")
+            if isinstance(inner, str):
+                yield "tool", inner
+            elif isinstance(inner, list):
+                for sub in inner:
+                    if isinstance(sub, dict) and sub.get("type") == "text":
+                        yield "tool", sub.get("text", "")
+
+
+def hist_turns(s: Transcript):
+    """(role, text) for every conversational message in a transcript."""
+    for rec in all_lines(s.path):
+        if s.agent == "claude":
+            role, msg = rec.get("type"), rec.get("message", {})
+        else:
+            if rec.get("type") != "message":
+                continue
+            msg = rec.get("message", {})
+            role = msg.get("role")
+        if role in ("user", "assistant"):
+            for who, text in parts_of(msg, role):
+                if text:
+                    yield who, text
+
+
+def rg_hits(pattern: str, sessions: list[Transcript], regex: bool, icase: bool):
+    """Which transcripts contain the pattern anywhere in their raw bytes.
+
+    This is a prefilter over tens of MB of JSONL, so it goes to ripgrep when it
+    can. It sees everything in the file — tool calls, file paths, diffs — not
+    just the conversation, which is deliberate: a hit here with no
+    conversational match still tells you the session touched the thing.
+    """
+    if not shutil.which("rg"):
+        return {s.path for s in sessions}
+    flags = ["-l", "-e", pattern]
+    if not regex:
+        flags.insert(0, "-F")
+    if icase:
+        flags.insert(0, "-i")
+    hits = set()
+    paths = [str(s.path) for s in sessions]
+    for i in range(0, len(paths), 400):            # stay under ARG_MAX
+        r = subprocess.run(["rg", *flags, "--", *paths[i:i + 400]],
+                           capture_output=True, text=True)
+        if r.returncode not in (0, 1):             # 1 is "no match", not an error
+            sys.exit(r.stderr.strip() or "ripgrep failed")
+        hits |= {Path(line) for line in r.stdout.splitlines() if line}
+    return hits
+
+
+def highlight(text: str, m, width: int) -> str:
+    """One line of context centred on the match, with the match bolded."""
+    text = " ".join(ANSI.sub("", text).split())
+    m = m.re.search(text) or m          # offsets shift once the escapes are gone
+    start = max(0, m.start() - width // 3)
+    window = text[start:start + width]
+    lead = "…" if start else ""
+    tail = "…" if start + width < len(text) else ""
+    hit = m.group(0)
+    shown = window.replace(hit, f"{BOLD}{YELLOW}{hit}{RESET}", 1) if hit else window
+    return f"{lead}{shown}{tail}"
+
+
+def hist_grep(a) -> None:
+    """Which session was that in?"""
+    flags = 0 if a.case_sensitive else re.I
+    try:
+        rx = re.compile(a.pattern if a.regex else re.escape(a.pattern), flags)
+    except re.error as e:
+        sys.exit(f"bad pattern: {e}")
+
+    candidates = hist_collect(a)
+    hit_paths = rg_hits(a.pattern, candidates, a.regex, not a.case_sensitive)
+    width = shutil.get_terminal_size((100, 24)).columns
+
+    found, shown = [], 0
+    for s in candidates:
+        if s.path not in hit_paths:
+            continue
+        matches = []
+        for role, text in hist_turns(s):
+            if a.conversation_only and role in ("tool", "ran"):
+                continue
+            m = rx.search(text)
+            if m:
+                matches.append((role, text, m))
+            if len(matches) >= a.max_matches:
+                break
+        found.append((s, matches))
+
+    found.sort(key=lambda pair: (not pair[1], -pair[0].mtime))
+    save_last([s for s, _ in found])
+    if not found:
+        scope = "every project" if a.all_projects else _tilde(os.getcwd())
+        print(f"{a.pattern!r} not found in any session under {scope}")
+        return
+
+    for i, (s, matches) in enumerate(found[: a.number], 1):
+        count = f"{len(matches)}+ hits" if matches else "elsewhere in file"
+        print(f"{DIM}{i:>3}{RESET} "
+              f"{HIST_COLOR[s.state]}{HIST_ICON[s.state]} {s.state:<8}{RESET} "
+              f"{CYAN}{s.short}{RESET} {s.agent:<6} {ago(s.mtime):>4} "
+              f"{DIM}{count:<16}{RESET} {clip(s.title, max(20, width - 60))}")
+        if a.all_projects:
+            print(f"      {DIM}{_tilde(s.cwd)}{RESET}")
+        for role, text, m in matches:
+            who = {"user": f"{GREEN}you   {RESET}",
+                   "tool": f"{CYAN}tool  {RESET}",
+                   "ran": f"{CYAN}ran   {RESET}"}.get(
+                       role, f"{YELLOW}{s.agent:<6}{RESET}")
+            print(f"      {who} {highlight(text, m, width - 20)}")
+        shown += 1
+    extra = len(found) - shown
+    if extra > 0:
+        print(f"{DIM}  … {extra} more (-n to raise the limit){RESET}")
+
+
+# ----------------------------------------------------------- history commands
+
+def hist_where(a) -> None:
+    """Which pane is that agent in? Answered from processes, not transcripts,
+    so nothing here is inferred."""
+    procs = agent_procs()
+    if not a.all_projects:
+        roots = [str(Path(x).expanduser().resolve()) for x in (a.project or [os.getcwd()])]
+        procs = [p for p in procs
+                 if any(p.cwd == r or p.cwd.startswith(r + "/") for r in roots)]
+    if not procs:
+        print("no agents running" + ("" if a.all_projects else " here (-a for everywhere)"))
+        return
+    for p in sorted(procs, key=lambda p: (p.cwd, p.where)):
+        ref = f"{BOLD}{p.ref}{RESET} " if p.ref else ""
+        print(f"{GREEN}*{RESET} {p.agent:<6} {DIM}pid{RESET} {p.pid:<8} "
+              f"{CYAN}{p.where:<22}{RESET} {ref}{_tilde(p.cwd)}")
+
+
+def hist_ls(a) -> None:
+    sessions = hist_collect(a)[: a.number]
+    save_last(sessions)
+    if not sessions:
+        where = "every project" if a.all_projects else os.getcwd()
+        print(f"no sessions for {where}")
+        return
+
+    if a.json:
+        print(json.dumps([s.__dict__ | {"path": str(s.path)} for s in sessions],
+                         indent=2, default=str))
+        return
+
+    width = shutil.get_terminal_size((100, 24)).columns
+    show_cwd = a.all_projects or len(a.project or []) > 1
+    cwd_w = 24 if show_cwd else 0
+    places = [s.sup_ref or s.where for s in sessions]
+    where_w = 15 if any(places) else 0
+    title_w = max(20, width - 4 - 9 - 7 - 5 - cwd_w - where_w - 6)
+
+    for i, s in enumerate(sessions, 1):
+        color = HIST_COLOR[s.state]
+        row = (f"{DIM}{i:>3}{RESET} {color}{HIST_ICON[s.state]} {s.state:<8}{RESET} "
+               f"{CYAN}{s.short}{RESET} {s.agent:<6} {ago(s.mtime):>4} ")
+        if show_cwd:
+            row += f"{DIM}{clip(_tilde(s.cwd), cwd_w):<{cwd_w}}{RESET} "
+        if where_w:
+            # a sup ref is better than a pane: it's what `sup attach` takes
+            place = s.sup_ref or s.where
+            tint = BOLD if s.sup_ref else CYAN
+            row += f"{tint}{clip(place, 14):<14}{RESET} "
+        row += clip(s.title, title_w)
+        print(row)
+
+
+def _tilde(path: str) -> str:
+    home = str(Path.home())
+    return "~" + path[len(home):] if path.startswith(home) else path
+
+
+def hist_show(a) -> None:
+    s = hist_select(a.ref, a)
+    print(f"{BOLD}{s.title}{RESET}")
+    place = f"  {s.sup_ref}" if s.sup_ref else ""
+    print(f"{DIM}{s.agent} {s.sid}  {_tilde(s.cwd)}  {ago(s.mtime)} ago  "
+          f"{s.size // 1024}K{place}{RESET}\n")
+    turns = []
+    for rec in tail_lines(s.path):
+        if s.agent == "claude":
+            role, msg = rec.get("type"), rec.get("message", {})
+        else:
+            if rec.get("type") != "message":
+                continue
+            msg = rec.get("message", {})
+            role = msg.get("role")
+        if role in ("user", "assistant"):
+            text = _text_of(msg)
+            if text:
+                turns.append((role, text))
+    for role, text in turns[-a.number:]:
+        tag = f"{GREEN}▸ you{RESET}" if role == "user" else f"{YELLOW}▸ {s.agent}{RESET}"
+        print(f"{tag}\n{clip(text, 600)}\n")
+
+
+def hist_resume(a) -> None:
+    s = hist_select(a.ref, a)
+    if s.state == "live" and not a.force:
+        if s.sup_ref:
+            sys.exit(f"{s.short} is live as {BOLD}{s.sup_ref}{RESET} — go there with "
+                     f"`sup attach {s.sup_ref}`,\nor pass --force to open a second "
+                     f"view of it")
+        if s.where:
+            how = (f"tmux switch-client -t {s.where}" if "TMUX" in os.environ
+                   else f"tmux attach -t {s.where}") if ":" in s.where else s.where
+            sys.exit(f"{s.short} is live in {BOLD}{s.where}{RESET} — go there with "
+                     f"`{how}`,\nor pass --force to open a second view of it")
+        sys.exit(f"{s.short} looks live ({ago(s.mtime)} ago) — `sup history where` "
+                 f"shows the panes it could be in,\nor pass --force to open a "
+                 f"second view")
+    if not Path(s.cwd).is_dir():
+        sys.exit(f"{s.cwd} no longer exists")
+
+    if s.agent == "claude":
+        cmd = ["claude", "--resume", s.sid] + (["--fork-session"] if a.fork else [])
+    else:
+        cmd = ["pi", "--fork" if a.fork else "--session", s.sid]
+    cmd += a.rest
+
+    print(f"{DIM}$ cd {_tilde(s.cwd)} && {' '.join(cmd)}{RESET}", file=sys.stderr)
+    if a.dry_run:
+        return
+    os.chdir(s.cwd)
+    os.execvp(cmd[0], cmd)   # hand the terminal over; no wrapper process left behind
+
+
+def hist_pick(a) -> None:
+    if not shutil.which("fzf"):
+        sys.exit("pick needs fzf")
+    sessions = hist_collect(a)[: a.number]
+    save_last(sessions)
+    if not sessions:
+        sys.exit("no sessions")
+
+    lines = "\n".join(
+        f"{i}\t{HIST_ICON[s.state]} {s.state:<8} {s.short} {s.agent:<6} "
+        f"{ago(s.mtime):>4}  {clip(_tilde(s.cwd), 28):<28} {clip(s.title, 70)}"
+        for i, s in enumerate(sessions, 1))
+    preview = f"{Path(sys.argv[0]).resolve()} history show {{1}} -n 6"
+    r = subprocess.run(
+        ["fzf", "--ansi", "--with-nth=2..", "--delimiter=\t",
+         "--preview", preview, "--preview-window=down,60%,wrap",
+         "--header=enter resumes"],
+        input=lines, capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        return
+    a.ref = r.stdout.split("\t")[0]
+    hist_resume(a)
+
+
+
 # ---------------------------------------------------------------------- main
 
 def add_launch_flags(s) -> None:
@@ -656,6 +1382,17 @@ def add_launch_flags(s) -> None:
                         "(e.g. -e PORT=4001)")
     s.add_argument("--delay", type=float, default=2.0, metavar="SECONDS",
                    help="wait before typing the task (default: 2.0)")
+
+
+def add_history_filters(s) -> None:
+    s.add_argument("project", nargs="*", help="project directories (default: cwd)")
+    s.add_argument("-a", "--all-projects", action="store_true",
+                   help="every project, not just this one")
+    s.add_argument("--agent", choices=["all", "claude", "pi"], default="all",
+                   help="which CLI's sessions to list (default: all)")
+    s.add_argument("-t", "--title", help="filter on title or id")
+    s.add_argument("-n", "--number", type=int, default=30, metavar="N",
+                   help="how many to show (default: 30)")
 
 
 REFS = """\
@@ -679,8 +1416,15 @@ examples:
   sup attach develop:pr-review
   sup stop develop:pr-review
   sup prune
+  sup history ls
+  sup history resume 3
+
+`sup ps` lists the agents sup is supervising; `sup history` lists every session
+on the machine, whoever started it.
 
 `sup <command> -h` for the flags of one command.""")
+    p.add_argument("-V", "--version", action="version",
+                   version=f"sup {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="<command>")
 
     def parser(name, help, epilog):
@@ -774,11 +1518,120 @@ examples:
                    help="list what would be removed, remove nothing")
     s.set_defaults(fn=cmd_prune)
 
+    # ---------------------------------------------------------------- history
+    hist = parser("history", "every session on this machine, live or finished",
+                  """\
+`sup ps` shows the agents sup started. `history` reads the transcripts Claude
+and pi keep for themselves, so it also sees sessions you started by hand, in a
+terminal that is long gone. Nothing here is a tmux session — a listed session
+is one conversation, named by the id its agent gave it.
+
+Sessions sup started are shown with their ref, and for those liveness is known
+rather than guessed; `sup attach <ref>` goes to them.
+
+An index is into the last listing this printed, so `history resume 3` means the
+third row of the `history ls` (or `grep`, or `pick`) you just ran. An id prefix
+works anywhere an index does.
+
+states: * live   + finished
+
+examples:
+  sup history ls                # sessions for the current directory
+  sup history ls -a             # every project
+  sup history ls ~/code/api     # one project
+  sup history show 3            # read the tail of one
+  sup history resume 3          # pick it back up where you left off
+  sup history grep "flaky test" # which session was that in?
+  sup history pick              # fzf, then resume""")
+    hist.set_defaults(fn=lambda a, _p=hist: _p.print_help())
+    hsub = hist.add_subparsers(dest="hcmd", metavar="<command>")
+
+    def hparser(name, help, epilog=""):
+        return hsub.add_parser(
+            name, help=help, description=help, epilog=epilog,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    s = hparser("ls", "list sessions, newest first")
+    add_history_filters(s)
+    s.add_argument("--json", action="store_true", help="machine-readable rows")
+    s.set_defaults(fn=hist_ls)
+
+    s = hparser("show", "print the tail of one session")
+    s.add_argument("ref", metavar="index|id", help="index from `history ls`, "
+                                                   "or an id prefix")
+    s.add_argument("-n", "--number", type=int, default=10, metavar="N",
+                   help="how many turns (default: 10)")
+    s.set_defaults(fn=hist_show, agent="all", all_projects=True, project=None,
+                   title=None)
+
+    s = hparser("resume", "pick a finished session back up", """\
+Replaces this process with the agent, in the directory the session ran in — so
+you land back where you left off, with no wrapper left behind.
+
+examples:
+  sup history resume 3
+  sup history resume 9f3c1b2a --fork        # branch, leaving the original
+  sup history resume 3 --dry-run            # print the command only
+  sup history resume 3 -- --model opus      # extra flags for the agent""")
+    s.add_argument("ref", metavar="index|id", help="index from `history ls`, "
+                                                   "or an id prefix")
+    s.add_argument("--fork", action="store_true",
+                   help="branch into a new session, leaving this one intact")
+    s.add_argument("--force", action="store_true",
+                   help="resume even if it looks live")
+    s.add_argument("--dry-run", action="store_true",
+                   help="print the command only")
+    s.add_argument("rest", nargs="*", metavar="-- <agent flags>",
+                   help="extra agent flags, after a -- separator")
+    s.set_defaults(fn=hist_resume, agent="all", all_projects=True, project=None,
+                   title=None, number=30)
+
+    s = hparser("grep", "search inside transcripts: which session was that in?",
+                """\
+Searches what you and the agent said, the tool calls it made, and the output it
+got back. Rows with no snippet matched elsewhere in the file — a path, a diff —
+which still answers "did this session touch that?".
+
+examples:
+  sup history grep "flaky test"
+  sup history grep -a TODO               # every project
+  sup history grep -c "race condition"   # conversation only, no tool output
+  sup history grep -E "fix.*auth"        # pattern is a regex""")
+    s.add_argument("pattern")
+    add_history_filters(s)
+    s.add_argument("-s", "--case-sensitive", action="store_true")
+    s.add_argument("-E", "--regex", action="store_true",
+                   help="pattern is a regex")
+    s.add_argument("-c", "--conversation-only", action="store_true",
+                   help="skip tool output — only what you and the agent said")
+    s.add_argument("-m", "--max-matches", type=int, default=3, metavar="N",
+                   help="snippets per session (default: 3)")
+    s.set_defaults(fn=hist_grep)
+
+    s = hparser("pick", "fzf over sessions, then resume")
+    add_history_filters(s)
+    s.set_defaults(fn=hist_pick, fork=False, force=False, dry_run=False, rest=[])
+
+    s = hparser("where", "which pane or terminal each running agent is in", """\
+Read off the process table, not the transcripts — nothing here is inferred.""")
+    s.add_argument("project", nargs="*", help="project directories (default: cwd)")
+    s.add_argument("-a", "--all-projects", action="store_true",
+                   help="every project, not just this one")
+    s.set_defaults(fn=hist_where)
+
     s = sub.add_parser("relay")  # internal: hook/extension callback
     s.set_defaults(fn=lambda a: sys.exit(relay()))
 
     a = p.parse_args()
-    a.fn(a)
+    rest = getattr(a, "rest", None)
+    if rest and rest[0] == "--":
+        a.rest = rest[1:]
+    try:
+        a.fn(a)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        os._exit(0)
 
 
 if __name__ == "__main__":

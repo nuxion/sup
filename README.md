@@ -19,23 +19,44 @@ develop:main       20:47:36 ! blocked  Claude needs your permission to use Bash
 docs:main          20:47:38 + done     turn finished
 ```
 
+```
+$ sup history ls
+  1 * live     f242fa45 claude   3s  develop:main    Rework the webhook retry path
+  2 * live     db9bd3fc claude  41s  ghostty(pts/10) Audit the migration scripts
+  3 + finished 8e06008c claude  20h                  Why the prompt wasn't sending
+```
+
 One file. No daemon, no config file, no dependencies.
 
 ---
 
 ## Install
 
-Needs Python 3.11+, tmux 3.2+, and whichever agents you want to run (`claude`,
-`pi`).
-
 ```bash
-chmod +x sup
-mv sup ~/.local/bin/
+./install.sh                   # -> ~/.local/bin/sup
+./install.sh --prefix ~/bin    # somewhere else
+./install.sh --uninstall       # remove it; ~/.sup is left alone
 ```
 
-Don't move or rename it afterwards — the generated hook config points at its
-absolute path, so relocating it silently breaks reporting for agents that are
-already running. (Restarting them fixes it.)
+It's one file with no dependencies, so if you'd rather not run a script,
+`install -m 755 sup ~/.local/bin/` is the whole of it. The script just adds the
+checks around that: the right Python, a directory that's actually on your PATH,
+and a warning if you've left a second copy of `sup` somewhere else — see below
+for why that one matters.
+
+Needs Python 3.11+, tmux 3.2+, and whichever agents you want to run (`claude`,
+`pi`). `sup history` additionally uses `rg` and `fzf` when they're there — it
+falls back to reading the files itself without ripgrep, and `history pick` is
+the only thing that needs fzf outright. The installer reports what's missing
+rather than refusing.
+
+**Don't move or rename `sup` afterwards.** The generated hook config points at
+its absolute path, so relocating it silently breaks reporting for agents that
+are already running — and a stale copy at the old path keeps being the one they
+report to. (Restarting them fixes it; re-running the installer tells you when
+it's a risk.)
+
+`sup --version` prints what you've got, and CHANGELOG.md says what changed.
 
 ---
 
@@ -170,6 +191,59 @@ history, which no other command does — `-n` first if you care.
 
 ---
 
+### Every session, not just sup's: `sup history`
+
+`sup ps` shows the agents sup started. `sup history` shows every session on the
+machine — including the ones you started by hand, weeks ago, in a terminal
+that's long gone — by reading the transcripts Claude and pi already keep for
+themselves. There's nothing to enable; it's reading files that are already
+there.
+
+```
+$ sup history ls
+  1 * live     f242fa45 claude   3s  develop:main    Rework the webhook retry path
+  2 * live     db9bd3fc claude  41s  ghostty(pts/10) Audit the migration scripts
+  3 + finished 8e06008c claude  20h                  Why the prompt wasn't sending
+```
+
+A listed session is one conversation, named by the id its agent gave it — not a
+tmux session. Rows sup started carry their ref, and `sup attach <ref>` goes
+straight there.
+
+```bash
+sup history ls                  # sessions for the current directory
+sup history ls -a               # every project
+sup history ls ~/code/api       # one project
+sup history show 3              # read the tail of one
+sup history resume 3            # pick it back up where you left off
+sup history resume 3 --fork     # branch, leaving the original intact
+sup history pick                # fzf with a preview, then resume
+sup history where               # which pane each running agent is in
+```
+
+An index means the row of the last listing, so `resume 3` refers to the
+`history ls` you just ran. An id prefix works anywhere an index does.
+
+`resume` replaces the process with the agent, in the directory the session ran
+in, so you land back where you left off. It refuses on a live session and tells
+you where that session already is — `--force` opens a second view anyway.
+
+Then there's the question of which session something was in:
+
+```bash
+sup history grep "flaky test"          # here
+sup history grep -a "RetryPolicy"      # everywhere
+sup history grep -c "race condition"   # conversation only, no tool output
+sup history grep -E "fix.*auth"        # regex
+```
+
+It searches what you and the agent said, the commands it ran, and the output it
+got back. A row with no snippet matched elsewhere in the file — a path, a diff —
+which still answers "did this session touch that?". Results are a listing, so
+`sup history show 2` reads the second hit.
+
+---
+
 ## The workflow it's built for
 
 Two panes. `sup logs -f` in one, your own work in the other. When a line goes
@@ -226,6 +300,23 @@ reads the last line of each.
 
 That's why there's no daemon: the files *are* the state. Nothing to start,
 nothing to crash, and it survives reboots for free.
+
+`sup history` is the other half, and it works the other way round: it reads the
+agents' own transcripts (`~/.claude/projects`, `~/.pi/agent/sessions`) rather
+than sup's logs, so it sees sessions sup never started. Transcripts can be
+megabytes, so listing reads only a bounded head and tail of each — enough for
+the cwd and the title — and `grep` shells out to ripgrep as a prefilter before
+parsing anything.
+
+Liveness is the one thing a transcript doesn't record: no agent writes an
+"ended" marker, and no process carries its session id. For sup's own agents
+there's no need to guess — the Claude hook payload and pi's extension context
+both carry the session id, `relay` writes it into the log, and `history` joins
+on it, which is where the refs in `sup history ls` come from. For everything
+else it's inferred: count the running agents per directory, call that many of
+the most recent transcripts live. A location is only printed when it's certain;
+with two agents in one directory `history where` lists the candidates instead
+of picking one.
 
 The logs are event streams, not terminal captures. Both agents are full-screen
 TUIs, so piping their output would give you redraw escape sequences rather than

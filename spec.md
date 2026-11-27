@@ -2,7 +2,7 @@
 
 Run several coding agents on different tasks, watch what they're doing the way
 you'd watch `docker compose logs`, and jump into any one of them when it needs
-you.
+you. Then find the session you had last week and pick it back up.
 
 This document records the decisions and why they were made. The README covers
 usage.
@@ -12,12 +12,20 @@ usage.
 ## 1. Scope
 
 **In:** launching agents on tasks, seeing their activity in real time, knowing
-which one is blocked, attaching to any of them.
+which one is blocked, attaching to any of them. Also — since `sup history` —
+finding a session that already happened and picking it back up, whether or not
+`sup` is the one that started it.
 
 **Out:** sandboxing, git worktree management, scheduling, cost control,
 multi-machine fleets. Every one of those is a real problem; none of them is
 *this* problem, and folding them in was what made the first two drafts of this
 tool worse than the third.
+
+The tool therefore has two halves, and they face opposite directions. The
+supervisor half (`start`, `ps`, `logs`, `attach`, `stop`, `prune`) owns agents
+it launched and knows their state because it arranged to be told. The reader
+half (`history`) owns nothing and knows what the agents already wrote down.
+Decisions 2.13–2.15 are about keeping that seam honest.
 
 Supported agents: Claude Code and pi. Adding a third means writing an
 event→state mapping, not touching the core.
@@ -153,7 +161,8 @@ tmux sessions are created as `sup/<session>`, not `<session>`. The prefix
 sessions, which matters because `sup stop <session>` kills a tmux session by
 name and would otherwise be able to destroy unrelated work that happened to
 share it. It also makes "which sessions are mine" a prefix match in
-`list-windows -a` rather than a guess.
+`list-windows -a` rather than a guess — which 2.15 later leans on to tell sup's
+own panes apart from every other agent on the machine.
 
 `attach` picks its verb from `$TMUX`. Outside tmux it `select-window`s and then
 `exec`s `tmux attach`. Inside tmux — including inside the `sup` session — it
@@ -200,6 +209,12 @@ relay that raises, blocks, or returns nonzero degrades or stalls the agent it
 was meant to observe. Losing a log line is strictly better than wedging a
 running agent. Observability must never be load-bearing.
 
+This extends to anything later added to the relay path. The session id lookup
+of 2.15 is reached through a plain `.get` on the Claude side and optional
+chaining inside a `try` on pi's, so an agent whose API has moved logs a line
+without an id rather than throwing inside its own event handler. A degraded
+join costs a ref in one listing; an exception there costs the user their agent.
+
 ### 2.10 Isolation is out of scope
 
 **Decision:** `--cwd` points at any directory. `sup` does not create worktrees,
@@ -218,10 +233,10 @@ worktree, a container, a VM — and `sup` neither knows nor cares.
 
 ### 2.11 One ref grammar, `session[:agent]`
 
-**Decision:** every subcommand takes the same ref. `develop` is a session;
-`develop:pr-review` is one agent in it. A bare session defaults to the agent
-`main` where a single target is needed (`start`, `attach`) and means "all of
-them" where a set is (`logs`, `stop`).
+**Decision:** every subcommand that addresses an agent takes the same ref.
+`develop` is a session; `develop:pr-review` is one agent in it. A bare session
+defaults to the agent `main` where a single target is needed (`start`,
+`attach`) and means "all of them" where a set is (`logs`, `stop`).
 
 **Why:** the first version had a flat namespace — one tmux session, one window
 per agent, names unique across the whole machine. That is fine for three agents
@@ -252,6 +267,9 @@ session, one word away from `sup stop develop:main`. It requires `--all` when
 the session holds more than one agent — the only guard rail in the tool, and
 justified because it is the only irreversible command.
 
+**Later exception:** `sup history` does not take refs, because most of what it
+addresses is not an agent sup owns. See 2.13.
+
 ### 2.12 `$SUP_LOG` is the whole contract with the relay
 
 **Decision:** the Claude relay writes to the path in `$SUP_LOG`, the same
@@ -265,6 +283,157 @@ where 2.9 says the code should be as close to nothing as possible. Passing the
 resolved path removes the resolution instead of duplicating it, and makes both
 adapters use one mechanism.
 
+### 2.13 Reading sessions is a subcommand, not a second tool
+
+**Decision:** the transcript reader is `sup history`, one command group inside
+`sup`. It shipped first as a separate script called `sesh`, which is gone — not
+deprecated, not aliased, removed.
+
+**Why:** the two halves overlap on exactly one thing — a session you care
+about — and splitting that across two binaries meant neither could answer the
+whole question. `sesh ls` could see every session on the machine but had to
+*guess* which were alive; `sup ps` knew precisely which were alive but could
+only see its own. Both facts live in one process now, and 2.15 is what that
+buys.
+
+**Why `history` and not `sessions`:** "session" was already taken. A sup session
+is a tmux session holding agents, and `sup ps` lists those. `sup sessions ls`
+would have read as "list my sup sessions" while meaning "list every transcript
+Claude and pi ever wrote" — the worst kind of name, one that is wrong only on
+second reading. `history` says *past*, which is the actual distinction.
+
+**Consequence accepted:** two addressing schemes in one CLI. The supervisor
+half takes refs (2.11); `history` takes an index into the last listing, or a
+session-id prefix. They are not interchangeable and deliberately don't look
+alike — `develop:pr-review` versus `3` or `f242fa45`. A ref names a *window sup
+owns*; an index names *a conversation*, most of which sup never touched. Where
+both exist for one session, `history ls` prints the ref, because `sup attach
+<ref>` is the more useful thing to be told.
+
+### 2.14 `history` reads the agents' transcripts, not sup's logs
+
+**Decision:** `history` derives everything from the JSONL transcripts the
+agents keep for themselves — `~/.claude/projects/<slug>/<uuid>.jsonl` and
+`~/.pi/agent/sessions/<slug>/<ts>_<uuid>.jsonl`. It never reads `~/.sup/logs`
+for content, and it never writes to a transcript.
+
+**Why:** the whole point is the sessions `sup` did not start. Those have no sup
+log, and there is no moment at which sup could have created one. The transcripts
+are already there, already append-only, already the agents' own record — the
+same reasoning as 2.2, applied to files someone else writes.
+
+Three consequences shape the implementation:
+
+*Transcripts are large.* Megabytes each, thousands of them. A listing reads a
+bounded head (64KB — enough to find `cwd`) and a bounded tail (256KB — enough
+to find the newest title and last prompt) of each file, and walks at most 5000.
+The tail is seeked by byte offset, so its first line is dropped as a probable
+fragment.
+
+*Search needs a prefilter.* `history grep` shells out to `rg -l` over the whole
+corpus before parsing a single line of JSON, in batches of 400 paths to stay
+under `ARG_MAX`. Without ripgrep it degrades to parsing everything, which works
+and is slow. The prefilter matches raw bytes, so a session can hit on a path or
+a diff with no conversational match — reported as "elsewhere in file", because
+"did this session touch that?" is a real question with a different answer.
+
+*The cwd in the directory name is lossy.* Both agents slug the cwd by flattening
+`/` and `.` to `-`, which cannot be reversed. The real `cwd` is read out of the
+transcript body instead; un-slugging is a last-resort guess for a file that
+doesn't carry one.
+
+### 2.15 Liveness is known for sup's agents and inferred for everyone else
+
+**Decision:** a transcript is live if sup's own log says so; failing that, the
+running agent processes are counted per directory and that many of the most
+recently written transcripts are called live.
+
+**Why the two paths:** a transcript records no ending. No agent writes an
+"ended" marker, a killed agent writes nothing at all, and no running process
+carries its session id in argv, environ or open fds — so from the transcripts
+alone, "live" is not observable.
+
+For sup's own agents it doesn't have to be. The Claude hook payload carries
+`session_id`, pi exposes `ctx.sessionManager.getSessionId()`, the relay writes
+it into the log (3, log record), and `history` joins transcript id → agent ref →
+tmux window. That makes state a lookup and location a fact, which is where the
+refs in `sup history ls` come from. It is also why the id is now recorded on
+*every* pi event rather than once at session start: `/new`, `/resume` and
+`/fork` re-fire `session_start` with a new id in the same window, so the log
+holds several and the last one wins.
+
+For everything else the count is the best available evidence, and it is kept
+deliberately weak: it will say *that* something is live, but a location is
+printed only when it is unambiguous — one running agent in that directory means
+one possible pane. With two, `where` is left blank and `history where` lists the
+candidates instead of picking one. Guessing a pane is worse than not answering,
+because the answer is a command the user is about to run.
+
+**The one trap worth recording:** sup's own panes must be excluded from that
+count. They are identified by the `sup/` tmux session prefix (2.6). Counting
+them would attribute every sup agent twice — once by id, once by `pgrep` — and
+each double-count promotes an unrelated transcript in the same directory to
+`live`.
+
+### 2.16 Install is a copy, and the installer exists to say so
+
+**Decision:** `install.sh` copies `sup` into a bin directory. There is no package, no build step, and no entry point. The
+non-functional setuptools metadata in `pyproject.toml` was removed rather than
+repaired.
+
+**Why not a package:** `pip install sup` would need `sup` to be an importable
+module, which means naming it `sup.py` and reaching it through a generated
+console script. The file would still be one file; it would just no longer be
+the thing you run, and `__file__` in the generated hook config (2.12, 3) would
+point into site-packages. A copy keeps the path the user chose the path the
+agents report to.
+
+**Why a script at all,** when the honest install is one `install` command: the
+checks are the content. The script's real job is the two things a copy can't
+tell you — that `$PREFIX` isn't on your `PATH`, and that another `sup` is
+sitting further down it. The second one is the whole reason it exists; see
+below.
+
+**The failure it's built to prevent:** generated hook config embeds the absolute
+path of the file that wrote it, so two copies of `sup` means agents reporting to
+whichever one launched them. The symptom is a half-populated `sup ps` after an
+upgrade that appeared to work. The installer walks `$PATH` by hand to find the
+other copies, because `command -v` stops at the first hit and bash has no `-a`
+for it — the copy that matters is precisely the one it wouldn't report. (The
+first draft of the installer used `command -v -a`, which is a zsh-ism; it
+silently found nothing, including a genuinely stale copy that was sitting
+there.)
+
+**Deliberately not done:** the installer does not edit shell config, does not
+install tmux or an agent, and does not refuse when something optional is
+missing. It reports and continues. `--uninstall` removes only what it put
+there — `~/.sup` holds the logs, and deleting someone's history is not an
+uninstaller's call.
+
+### 2.17 One version, in the file
+
+**Decision:** `VERSION` near the top of `sup` is the only place the version is
+written. `sup --version` prints it, the `starting` log line records it (3), and
+CHANGELOG.md explains it. Nothing derives it from git, and no second file
+restates it.
+
+**Why not `pyproject.toml`:** two declarations of one number is a drift bug
+waiting for the first release someone does in a hurry. Since 2.16 removed the
+packaging metadata, the file that gets installed is also the file that knows
+what it is.
+
+**Why it's in the log:** the `starting` record carries `sup: <version>` so a log
+line is attributable to a copy of the tool. Combined with 2.16's failure mode,
+that turns "an old copy is still running the hooks" from a guess into something
+you can read off `sup logs`.
+
+**Scheme:** `MAJOR.MINOR.PATCH`, and until 1.0 MINOR means "commands or output
+changed". The surfaces that count as breaking once there is a 1.0 are the ones
+other things can be built on: the ref grammar (2.11), the existing fields of
+the log record (3), `$SUP_LOG` (2.12), and the exit status of anything
+scriptable. Activity text is not one of them — it's for reading, and 2.1 bounds
+what it can even say.
+
 ---
 
 ## 3. Layout
@@ -274,6 +443,25 @@ adapters use one mechanism.
   logs/<session>/<agent>.jsonl   append-only event log, one per agent
   claude-hooks.json              generated; passed via claude --settings
   pi-sup.ts                      generated; passed via pi -e
+  history-last.json              the last `sup history` listing, so an index
+                                 means the row the user just looked at
+```
+
+Read, never written (2.14):
+
+```
+~/.claude/projects/<slug>/<uuid>.jsonl          override the root with CLAUDE_HOME
+~/.pi/agent/sessions/<slug>/<ts>_<uuid>.jsonl   override the root with PI_HOME
+```
+
+In the repo:
+
+```
+sup                            the tool
+install.sh                     copies it onto your PATH (2.16)
+CHANGELOG.md                   what changed, and what counts as a change (2.17)
+pyproject.toml                 formatter/type-checker config only (2.16)
+README.md / spec.md            usage / this
 ```
 
 A directory per session rather than a `session__agent.jsonl` flat file: it makes
@@ -289,8 +477,18 @@ Log record:
 {"ts": 1757450855.2, "state": "working", "msg": "Bash pytest -x tests/", "session_id": "abc123"}
 ```
 
-`session_id` is captured so an agent can be resumed later (`claude --resume`,
-`pi --session`). Nothing in `sup` uses it yet.
+The `starting` line additionally carries `agent`, `cwd` and `sup` (the version
+that launched it, 2.17). Readers must tolerate fields they don't know and
+fields that aren't there: every record is written by whichever copy of `sup`
+was installed at the time.
+
+`session_id` is what makes a log line joinable to a transcript, and so to a
+resumable session (`claude --resume`, `pi --session`). It is the only field the
+reader half reads out of sup's own logs (2.15).
+
+`history-last.json` is cache, not state: delete it and the next listing rebuilds
+it. It holds one listing for the whole machine rather than one per terminal,
+which is the compromise noted in 4.
 
 ---
 
@@ -304,6 +502,31 @@ Log record:
   reports it `gone` (2.3).
 - No programmatic way to answer a blocked agent — `sup attach` is the answer.
 - `sup` is a Python script, not a compiled binary, and Python 3.11+ is required.
+- Not installable with pip, pipx or uv (2.16). `install.sh` is bash, so
+  installing on a machine without bash is the manual `install -m 755`.
+- Nothing stops two copies of `sup` at different paths from supervising the
+  same machine, and agents keep reporting to the path that launched them.
+  `install.sh` warns; it will not delete the other copy.
+- The version is only as honest as the install. A copy you moved by hand
+  reports whatever `VERSION` it was built with, which is correct, and says
+  nothing about what else is on the PATH.
+- An agent sup just started is invisible to `sup history` until the agent writes
+  its first transcript line, which Claude does not do until the first turn. `sup
+  ps` covers that window; the two listings are briefly inconsistent.
+- `sup prune` deletes the log, and with it the id→ref link, so a pruned agent's
+  transcript reverts to the inferred liveness of 2.15 and loses its ref.
+- `history` indexes are one listing per machine, not per terminal. Two shells
+  taking turns at `history ls` will clobber each other's numbering; id prefixes
+  don't have that problem.
+- `history` liveness is a count, not an identity (2.15). It cannot be wrong
+  about *how many* sessions are live in a directory, and it can be wrong about
+  *which*, when several were written within moments of each other.
+- `history` reads `/proc` and `pgrep -x`, so liveness and `where` are
+  Linux-only. The listing itself is portable.
+- `history grep` searches the transcript as the agent wrote it, which includes
+  tool output — secrets that passed through a tool call are findable in it. This
+  is a property of the transcripts, not of `sup`, but `grep` is what makes it
+  easy.
 
 ---
 
@@ -320,6 +543,22 @@ the allowlist is a policy decision, not a tool decision.
 
 **Waiting.** No `sup wait <name>` to block until `done`. Poll `sup ps` if you
 need it.
+
+**Titles in `sup ps`.** The join of 2.15 runs both ways: `ps` could show the
+title Claude gave the session instead of its last tool call. Left out because
+it puts a transcript read behind the one command expected to be instant, and
+`ps` answers "what is it doing", which the activity line already does better.
+
+**`history resume --into <ref>`.** Resuming a past session into a new
+sup-managed window, rather than replacing the current process, is the obvious
+next use of the join. Left out until the simple form has been lived with:
+`resume` currently has no opinion about tmux at all, which is what makes it
+usable from anywhere.
+
+**One merged listing.** No single command that shows sup's agents and every
+past session together. The two have different nouns, different addressing
+(2.13) and different reliability (2.15); the one honest way to show them in one
+table would be to weaken all three.
 
 **PTY ownership.** Owning real PTYs instead of shelling out to tmux would give
 persistence across tmux restarts and remove the `send-keys` timing race — the

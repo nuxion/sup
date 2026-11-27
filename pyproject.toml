@@ -1,21 +1,18 @@
-[build-system]
-requires = ["setuptools>=45", "wheel"]
-build-backend = "setuptools.build_meta"
-
-[project]
-name = "sup"
-version = "0.1.0"
-description = "Run coding agents like containers"
-readme = "README.md"
-requires-python = ">=3.11"
-authors = [{name = "Xavier Petit", email = "nuxion@gmail.com"}]
-license = {text = "MIT"}
-
-[project.scripts]
-sup = "sup:main"
-
-[tool.setuptools]
-packages = ["sup"]
+# sup is one executable file with no dependencies, so there is nothing here to
+# build and no package to install — `./install.sh` copies it onto your PATH.
+#
+# This file used to declare a setuptools package (`packages = ["sup"]`, a
+# `sup:main` entry point). Neither could work: there is no `sup/` package and
+# `sup` has no `.py` extension, so it isn't importable. It's dropped rather
+# than repaired, because repairing it means renaming the one file the whole
+# design rests on. The version lives in `sup` itself (`VERSION`), which
+# `sup --version` prints and CHANGELOG.md records.
+#
+# What's left is formatter and type-checker config, which read files, not
+# packages. Point them at the script explicitly — it has no extension, so
+# globbing won't find it:
+#
+#     black sup && isort sup && mypy sup
 
 [tool.black]
 line-length = 88
