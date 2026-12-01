@@ -8,6 +8,20 @@ it already claimed to". What counts as a breaking change, once there is a 1.0:
 the ref grammar, the log record's existing fields, `$SUP_LOG`, and the exit
 status of anything scriptable.
 
+## 0.4.0 — 2026-12-01
+
+- Added: `--trust` on `start` and `add`, which accepts claude's "do you trust
+  the files in this folder?" dialog for `--cwd` before launching. That dialog
+  sits in front of the input box, so on a folder claude hasn't seen the task —
+  typed `--delay` seconds later — landed on the dialog and the agent never
+  started. It marks the folder trusted in `$CLAUDE_CONFIG_DIR/.claude.json`,
+  or `~/.claude.json`, with a read-change-rename that keeps the file's
+  permissions and every other key; an unreadable or unwritable config is an
+  error and no agent is launched. Opt-in, because trusting a folder is yours to
+  decide — without the flag sup writes nothing outside `~/.sup/`. It's a claude
+  flag, so pairing it with `--agent pi` is an error, and it's recorded on the
+  `starting` log line.
+
 ## 0.3.0 — 2026-11-27
 
 Three things an agent needs to be driven by something other than a person at a

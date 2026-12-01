@@ -111,6 +111,7 @@ Useful flags, on both `start` and `add`:
 | `--cwd <dir>` | where it runs; any directory, git or not |
 | `-e K=V` | environment for that agent — repeatable |
 | `--permission-mode <mode>` | claude's permission mode, so it asks less or nothing |
+| `--trust` | accept claude's folder trust dialog for `--cwd` before launching |
 | `--delay <s>` | wait before typing the task (default 2) |
 
 `--permission-mode` is passed straight through to `claude --permission-mode`:
@@ -120,6 +121,24 @@ flag you get claude's own default, which means an unattended agent will sit
 `--agent pi --permission-mode …` is an error rather than a silent no-op, and the
 mode is recorded on the `starting` line of the log so a log says what the agent
 was allowed to do.
+
+`--trust` is for a `--cwd` claude hasn't been run in before. The first time it
+is, claude asks "do you trust the files in this folder?", and that dialog sits
+in front of the input box — so the task, typed two seconds later, lands on the
+dialog and the agent never starts. `--trust` marks the folder trusted in
+`~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) first, so there is no
+dialog to land on:
+
+```bash
+sup start review "audit this" --cwd ~/code/fresh-clone --trust
+```
+
+It's opt-in on purpose. `sup` is a generic launcher and trusting a folder is
+your decision, so without the flag nothing outside `~/.sup/` is written. It's a
+claude flag, so `--agent pi --trust` is an error; if the config can't be read
+or written, `sup` says so and launches nothing. To undo it, drop the folder's
+entry under `projects` in that file, or set its `hasTrustDialogAccepted` to
+`false`.
 
 `-e` matters more than it looks. Agents in different directories still share
 ports and databases, so if three of them each start a dev server, give them

@@ -40,7 +40,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 HOME = Path(os.environ.get("SUP_HOME", Path.home() / ".sup"))
 LOGS = HOME / "logs"
@@ -193,6 +193,53 @@ def claude_settings() -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps({"hooks": hooks}, indent=2))
     return p
+
+
+def trust_folder(cwd: str) -> None:
+    """Accept Claude's "do you trust the files in this folder?" for `cwd`.
+
+    That dialog sits in front of the input box, so a prompt typed a couple of
+    seconds after launch lands on the dialog instead of the box and the agent
+    never starts. Setting the key Claude Code sets itself when you answer it
+    means the dialog never appears.
+
+    Running Claude sessions rewrite this file themselves, so the whole thing is
+    one quick read-change-rename: the clash window stays small, and a reader
+    never sees a half-written file.
+    """
+    cfg = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json"
+    try:
+        data = json.loads(cfg.read_text())
+    except OSError as e:
+        sys.exit(f"--trust: cannot read {cfg}: {e}")
+    except ValueError as e:
+        sys.exit(f"--trust: {cfg} is not valid JSON: {e}")
+    if not isinstance(data, dict):
+        sys.exit(f"--trust: {cfg} is not a JSON object")
+
+    projects = data.setdefault("projects", {})
+    if not isinstance(projects, dict):
+        sys.exit(f"--trust: 'projects' in {cfg} is not a JSON object")
+    entry = projects.get(cwd)
+    if not isinstance(entry, dict):
+        entry = {}
+    if entry.get("hasTrustDialogAccepted") is True:
+        return  # already trusted — leave the file alone
+    entry["hasTrustDialogAccepted"] = True
+    projects[cwd] = entry
+
+    try:
+        fd, tmp = tempfile.mkstemp(dir=cfg.parent, prefix=".claude.json.")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(data, f, indent=2)
+            shutil.copymode(cfg, tmp)
+            os.replace(tmp, cfg)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+    except OSError as e:
+        sys.exit(f"--trust: cannot write {cfg}: {e}")
 
 
 # ----------------------------------------------------------------- pi adapter
@@ -429,6 +476,9 @@ def spawn(session: str, window: str, a, new_session: bool) -> None:
     if a.permission_mode and a.agent != "claude":
         sys.exit(f"--permission-mode is a claude flag; {a.agent} has no "
                  f"permission prompts to skip")
+    if getattr(a, "trust", False) and a.agent != "claude":
+        sys.exit(f"--trust is a claude flag; {a.agent} has no folder trust "
+                 f"dialog to accept")
     prompt = resolve_prompt(a)
     cwd = str(Path(a.cwd).expanduser().resolve())
     path = log_path(session, window)
@@ -436,6 +486,8 @@ def spawn(session: str, window: str, a, new_session: bool) -> None:
     path.write_text("")  # fresh log per run
 
     if a.agent == "claude":
+        if getattr(a, "trust", False):
+            trust_folder(cwd)
         launch = f"claude --settings {claude_settings()}"
         if a.permission_mode:
             launch += f" --permission-mode {a.permission_mode}"
@@ -460,6 +512,8 @@ def spawn(session: str, window: str, a, new_session: bool) -> None:
     target = f"{ts}:{window}"
     tmux("send-keys", "-t", target, launch, "Enter", check=True)
     mode = {"permission_mode": a.permission_mode} if a.permission_mode else {}
+    if getattr(a, "trust", False):
+        mode["trust"] = True
     append(path, "starting", f"{a.agent} in {cwd}", agent=a.agent, cwd=cwd,
            sup=VERSION, **mode)
 
@@ -1536,6 +1590,9 @@ def add_launch_flags(s) -> None:
     s.add_argument("--permission-mode", choices=PERMISSION_MODES, metavar="MODE",
                    help="claude's permission mode, so it asks less or nothing: "
                         f"{', '.join(PERMISSION_MODES)} (default: claude's own)")
+    s.add_argument("--trust", action="store_true",
+                   help="accept claude's folder trust dialog for --cwd before "
+                        "launching, so the typed task doesn't land on it")
     s.add_argument("--delay", type=float, default=2.0, metavar="SECONDS",
                    help="wait before typing the task (default: 2.0)")
 

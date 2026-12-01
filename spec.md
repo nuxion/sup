@@ -468,6 +468,37 @@ might not have meant, and the thing it would automate is already one command.
 There is no build step for it to run, which is the only other reason to want
 one.
 
+### 2.19 `--trust` is opt-in, and it writes Claude's own config
+
+**Decision:** `--trust` sets `projects[<cwd>].hasTrustDialogAccepted = true` in
+`$CLAUDE_CONFIG_DIR/.claude.json` (or `~/.claude.json`) before launching, and
+`sup` does nothing of the kind without the flag.
+
+**Why:** Claude Code's "do you trust the files in this folder?" dialog sits in
+front of the input box. The prompt is typed `--delay` seconds after launch
+(2.8), so on a folder Claude hasn't seen before the prompt lands on the dialog
+and the agent never starts its task. The dialog cannot be answered by a flag on
+`claude`, so the only way to clear it ahead of time is the key Claude Code sets
+itself when you answer it.
+
+**Opt-in, because this is not sup's file.** `sup` is a generic launcher; it
+owns `~/.sup/` and nothing else. Trusting a folder is a security decision, and
+a launcher that silently made it for every `--cwd` would be answering a
+question that was asked of the user. With no flag, the dialog appears and you
+answer it.
+
+**How:** the write is one read–change–rename — temporary file in the same
+directory, permissions copied from the original, `os.replace` over it. Running
+Claude sessions rewrite that file themselves, so the point is both that a
+reader never sees a half-written file and that the window for a lost write
+stays in the milliseconds. If the file can't be read, parsed or written, `sup`
+exits and launches nothing rather than starting an agent that will sit on the
+dialog.
+
+**Cost:** a clash is possible, if small (4). The trust is recorded for `--cwd`
+exactly, so a session started by hand in a subdirectory may still ask. It's a
+claude flag, so `--agent pi --trust` is an error rather than a silent no-op.
+
 ---
 
 ## 3. Layout
@@ -533,6 +564,8 @@ which is the compromise noted in 4.
 - Activity granularity is bounded by the agents' own event vocabularies (2.1).
 - `Notification` disambiguation is text-based and fragile (2.5).
 - `--delay` before typing the initial prompt is a race (2.8).
+- `--trust` can lose a write if a running Claude session rewrites
+  `~/.claude.json` between sup's read and its rename (2.19).
 - No log rotation; `sup start`/`sup add` truncate the log for that ref.
 - Nothing reconciles a renamed or moved tmux window with its log, so `ps`
   reports it `gone` (2.3).
